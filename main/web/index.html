@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>ESP-Droid 无线传输</title>
+<style>
+  :root { --accent:#ff5a2e; --accent2:#ff8a45; --bg:#f5f6f8; --card:#ffffff; --text:#1d1d22; --muted:#8a8a94; --line:#ececf0; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; }
+  .hero { background:linear-gradient(135deg,#ff8a45,#ff4526); color:#fff; padding:26px 20px 34px; border-radius:0 0 26px 26px; }
+  .hero h1 { margin:0; font-size:23px; letter-spacing:.5px; }
+  .hero p { margin:8px 0 0; opacity:.9; font-size:13px; }
+  .chips { margin-top:14px; display:flex; gap:8px; flex-wrap:wrap; }
+  .chip { background:rgba(255,255,255,.2); padding:4px 10px; border-radius:999px; font-size:12px; }
+  .wrap { max-width:760px; margin:0 auto; padding:0 14px 40px; }
+  .card { background:var(--card); border-radius:18px; padding:16px; margin-top:14px; box-shadow:0 6px 20px rgba(24,20,60,.05); }
+  .card h2 { margin:0 0 12px; font-size:16px; display:flex; align-items:center; justify-content:space-between; }
+  .card h2 span { font-size:12px; color:var(--muted); font-weight:400; }
+  .drop { border:2px dashed #ffc4ae; background:#fff8f4; border-radius:14px; padding:22px 14px; text-align:center; cursor:pointer; transition:.2s; }
+  .drop.over { background:#ffefe7; border-color:var(--accent); }
+  .drop .big { font-size:17px; font-weight:600; color:var(--accent); }
+  .drop .sub { color:var(--muted); font-size:13px; margin-top:6px; }
+  input[type=file] { display:none; }
+  .bar { height:8px; background:#eeeef2; border-radius:99px; overflow:hidden; margin-top:12px; display:none; }
+  .bar i { display:block; height:100%; width:0; background:linear-gradient(90deg,#ff8a45,#ff4526); transition:width .15s; }
+  .status { font-size:13px; color:var(--muted); margin-top:8px; min-height:18px; }
+  .row { display:flex; align-items:center; gap:12px; padding:12px 2px; border-top:1px solid var(--line); }
+  .row:first-of-type { border-top:none; }
+  .ico { width:44px; height:44px; border-radius:12px; background:linear-gradient(135deg,#48dc8d,#14a257); color:#fff; display:flex; align-items:center; justify-content:center; font-size:12px; font-weight:700; flex:none; }
+  .ico.app { background:linear-gradient(135deg,#ff8a4c,#ff4426); }
+  .meta { flex:1; min-width:0; }
+  .meta .name { font-size:14px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .meta .sub { font-size:12px; color:var(--muted); margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  button { border:none; border-radius:999px; padding:9px 16px; font-size:13px; font-weight:600; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; }
+  button.primary:disabled { opacity:.5; }
+  button.ghost { background:#f1f1f5; color:#5a5a64; padding:9px 12px; }
+  .badge { display:inline-block; background:#ffede6; color:var(--accent); font-size:11px; padding:2px 8px; border-radius:99px; margin-left:6px; }
+  .badge.gray { background:#f0f0f4; color:var(--muted); }
+  .empty { color:var(--muted); font-size:13px; text-align:center; padding:16px 0 8px; }
+  .tip { font-size:12px; color:var(--muted); line-height:1.7; margin-top:14px; }
+  .input { width:100%; border:1px solid #e6e6ee; border-radius:12px; padding:10px 12px; font-size:14px; outline:none; background:#fafafc; color:var(--text); }
+  .input:focus { border-color:var(--accent); background:#fff; }
+  textarea.input { min-height:74px; resize:vertical; font-family:monospace; font-size:12px; }
+  .btnrow { display:flex; gap:8px; align-items:center; margin-top:10px; }
+  .btnrow .input { flex:1; min-width:0; }
+  .btnrow button { flex:none; white-space:nowrap; }
+  .aplist { margin-top:10px; }
+  .ap { display:flex; align-items:center; justify-content:space-between; padding:10px 2px; border-top:1px solid var(--line); font-size:14px; cursor:pointer; }
+  .ap:first-child { border-top:none; }
+  .ap .rssi { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<div class="hero">
+  <h1>ESP-Droid 无线传输</h1>
+  <p>ESP32-S31 · 480×480 AMOLED · Android 兼容系统</p>
+  <div class="chips"><span class="chip">家庭 Wi-Fi 联网</span><span class="chip">在线书城搜索</span><span class="chip">APK 解析安装</span></div>
+</div>
+<div class="wrap">
+  <div class="card">
+    <h2>家庭 Wi-Fi <span>设备联网 · 在线书城</span></h2>
+    <div class="status" id="netStatus">读取网络状态…</div>
+    <input class="input" id="ssid" placeholder="家庭 Wi-Fi 名称（SSID）" style="margin-top:10px" autocomplete="off">
+    <input class="input" id="pass" type="password" placeholder="Wi-Fi 密码" style="margin-top:8px" autocomplete="off">
+    <div class="btnrow">
+      <button class="primary" onclick="connectWifi()">连接并保存</button>
+      <button class="ghost" id="scanBtn" onclick="scanWifi()">扫描附近 Wi-Fi</button>
+    </div>
+    <div class="aplist" id="apList"></div>
+    <div class="tip">设备连接家庭 Wi-Fi 后，即可在设备的番茄书城在线搜索与阅读小说；配置会自动保存，下次开机自动重连。</div>
+  </div>
+
+  <div class="card">
+    <h2>番茄书城快速搜索 <span>结果直接显示在设备上</span></h2>
+    <div class="btnrow">
+      <input class="input" id="q" placeholder="输入小说名，如 十日终焉" autocomplete="off">
+      <button class="primary" id="searchBtn" onclick="quickSearch()">搜索</button>
+    </div>
+    <div class="status" id="searchStatus"></div>
+  </div>
+
+  <div class="card">
+    <h2>番茄 Cookie <span>可选 · 用于解锁更多章节</span></h2>
+    <textarea class="input" id="cookie" placeholder="粘贴番茄登录 Cookie，留空保存可清除"></textarea>
+    <div class="btnrow"><button class="primary" onclick="saveCookie()">保存 Cookie</button></div>
+    <div class="status" id="cookieStatus"></div>
+  </div>
+
+  <div class="card">
+    <h2>上传 APK <span>支持拖拽 / 点击选择</span></h2>
+    <div class="drop" id="drop">
+      <div class="big">选择或拖入 APK 文件</div>
+      <div class="sub">例如：番茄免费小说 apk（可分批上传，设备端解析安装）</div>
+      <div class="bar" id="bar"><i id="barFill"></i></div>
+      <div class="status" id="status"></div>
+    </div>
+    <input type="file" id="file" accept=".apk,application/vnd.android.package-archive" multiple>
+  </div>
+
+  <div class="card">
+    <h2>设备端文件 <span id="fileCount"></span></h2>
+    <div id="files"></div>
+  </div>
+
+  <div class="card">
+    <h2>设备已安装应用 <span id="appCount"></span></h2>
+    <div id="apps"></div>
+  </div>
+
+  <div class="tip">
+    安装流程：上传 APK → 点击「安装」→ 设备屏幕显示解析进度与结果。<br>
+    在线书城：先连接家庭 Wi-Fi，再到设备「番茄免费小说 → 书城」使用热门关键词，或在这里快速搜索。<br>
+    提示：离开设备「无线传输」页面后热点会自动关闭，家庭 Wi-Fi 会保持连接。
+  </div>
+</div>
+<script>
+const $ = (s) => document.querySelector(s);
+const statusEl = $('#status'), bar = $('#bar'), barFill = $('#barFill');
+let uploading = false;
+
+function fmtSize(n) {
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+function setStatus(t, color) { statusEl.textContent = t || ''; statusEl.style.color = color || 'var(--muted)'; }
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function refresh() {
+  try {
+    const f = await (await fetch('/api/files')).json();
+    const files = f.files || [];
+    $('#fileCount').textContent = files.length + ' 个文件';
+    $('#files').innerHTML = files.length ? files.map(x => `
+      <div class="row">
+        <div class="ico">APK</div>
+        <div class="meta"><div class="name">${esc(x.name)}</div><div class="sub">${fmtSize(x.size)}</div></div>
+        <button class="primary" onclick="install('${esc(x.name)}')">安装</button>
+        <button class="ghost" onclick="del('${esc(x.name)}')">删除</button>
+      </div>`).join('') : '<div class="empty">暂无上传文件</div>';
+
+    const a = await (await fetch('/api/apps')).json();
+    const apps = a.apps || [];
+    $('#appCount').textContent = apps.length + ' 个应用';
+    $('#apps').innerHTML = apps.length ? apps.map(x => `
+      <div class="row">
+        <div class="ico app">${esc((x.label || '?').slice(0, 1))}</div>
+        <div class="meta">
+          <div class="name">${esc(x.label)}<span class="badge ${x.compat ? '' : 'gray'}">${x.compat ? 'Android 兼容' : '暂未适配'}</span></div>
+          <div class="sub">${esc(x.package)} · ${esc(x.version)} · ${esc(x.executor)}</div>
+        </div>
+      </div>`).join('') : '<div class="empty">暂无应用</div>';
+  } catch (e) { /* device busy */ }
+}
+
+function uploadOne(file) {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/upload?name=' + encodeURIComponent(file.name));
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        const p = Math.round(e.loaded * 100 / e.total);
+        bar.style.display = 'block';
+        barFill.style.width = p + '%';
+        setStatus(`正在上传 ${file.name} · ${p}%（${fmtSize(e.loaded)} / ${fmtSize(e.total)}）`, 'var(--accent)');
+      }
+    };
+    xhr.onload = () => resolve(xhr.status === 200);
+    xhr.onerror = () => resolve(false);
+    xhr.send(file);
+  });
+}
+
+async function handleFiles(list) {
+  if (uploading) return;
+  const files = Array.from(list);
+  if (!files.length) return;
+  for (const f of files) {
+    if (!/\.apk$/i.test(f.name)) { setStatus('仅支持上传 .apk 文件', '#e5484d'); continue; }
+    uploading = true;
+    setStatus(`准备上传 ${f.name}…`);
+    const ok = await uploadOne(f);
+    uploading = false;
+    bar.style.display = 'none'; barFill.style.width = '0';
+    if (ok) setStatus(`${f.name} 上传完成，请点击「安装」`, '#16a34a');
+    else setStatus(`${f.name} 上传失败，请重试`, '#e5484d');
+    refresh();
+  }
+}
+
+async function install(name) {
+  try {
+    const r = await fetch('/api/install?name=' + encodeURIComponent(name), { method: 'POST' });
+    if (r.ok) {
+      setStatus(`已提交安装：${name}，请在设备屏幕上查看解析结果`, '#16a34a');
+      setTimeout(refresh, 3000); setTimeout(refresh, 8000); setTimeout(refresh, 15000);
+    } else setStatus('安装请求失败', '#e5484d');
+  } catch (e) { setStatus('设备正忙，请稍后重试', '#e5484d'); }
+}
+
+async function del(name) {
+  await fetch('/api/delete?name=' + encodeURIComponent(name), { method: 'POST' });
+  refresh();
+}
+
+const drop = $('#drop'), fileInput = $('#file');
+drop.onclick = () => fileInput.click();
+fileInput.onchange = () => { handleFiles(fileInput.files); fileInput.value = ''; };
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); handleFiles(e.dataTransfer.files); };
+let _aps = [];
+async function refreshNet() {
+  try {
+    const n = await (await fetch('/api/net')).json();
+    const el = $('#netStatus');
+    if (n.connected) { el.textContent = `已连接：${n.ssid} · ${n.ip}`; el.style.color = '#16a34a'; }
+    else if (n.configured) { el.textContent = `正在连接：${n.ssid}…`; el.style.color = '#f59e0b'; }
+    else { el.textContent = '未连接家庭 Wi-Fi，请填写或扫描后连接'; el.style.color = 'var(--muted)'; }
+    if (n.cookie && !$('#cookieStatus').textContent) $('#cookieStatus').textContent = '已保存 Cookie';
+  } catch (e) { /* device busy */ }
+}
+async function scanWifi() {
+  const btn = $('#scanBtn'), list = $('#apList');
+  btn.disabled = true; btn.textContent = '扫描中…';
+  list.innerHTML = '<div class="empty">正在扫描附近 Wi-Fi，请稍候…</div>';
+  try {
+    const r = await (await fetch('/api/scan')).json();
+    _aps = r.aps || [];
+    if (!r.ok) list.innerHTML = '<div class="empty">扫描失败，可直接手动输入 Wi-Fi 名称</div>';
+    else if (!_aps.length) list.innerHTML = '<div class="empty">未发现可用网络</div>';
+    else list.innerHTML = _aps.map((x, i) => `<div class="ap" onclick="pickAp(${i})"><span>${esc(x.ssid)}</span><span class="rssi">${x.rssi} dBm</span></div>`).join('');
+  } catch (e) { list.innerHTML = '<div class="empty">设备忙，请稍后重试</div>'; }
+  btn.disabled = false; btn.textContent = '扫描附近 Wi-Fi';
+}
+function pickAp(i) {
+  if (!_aps[i]) return;
+  $('#ssid').value = _aps[i].ssid;
+  $('#pass').focus();
+}
+async function connectWifi() {
+  const ssid = $('#ssid').value.trim(), pass = $('#pass').value;
+  const el = $('#netStatus');
+  if (!ssid) { el.textContent = '请先填写家庭 Wi-Fi 名称'; el.style.color = '#e5484d'; return; }
+  el.textContent = '正在提交连接请求…'; el.style.color = 'var(--muted)';
+  try {
+    const r = await (await fetch('/api/wifi?ssid=' + encodeURIComponent(ssid) + '&pass=' + encodeURIComponent(pass), { method: 'POST' })).json();
+    if (r.ok) {
+      el.textContent = '已提交，设备正在连接 ' + ssid + '…'; el.style.color = '#f59e0b';
+      setTimeout(refreshNet, 1500); setTimeout(refreshNet, 4000); setTimeout(refreshNet, 8000);
+    } else { el.textContent = '连接请求失败，请检查 Wi-Fi 名称'; el.style.color = '#e5484d'; }
+  } catch (e) { el.textContent = '设备忙，请稍后重试'; el.style.color = '#e5484d'; }
+}
+async function quickSearch() {
+  const q = $('#q').value.trim(), st = $('#searchStatus');
+  if (!q) { st.textContent = '请输入书名或作者'; st.style.color = '#e5484d'; return; }
+  st.textContent = '正在发送搜索请求…'; st.style.color = 'var(--muted)';
+  try {
+    const r = await (await fetch('/api/search?q=' + encodeURIComponent(q), { method: 'POST' })).json();
+    if (r.ok) { st.textContent = '已提交搜索「' + q + '」，请在设备上查看书城结果'; st.style.color = '#16a34a'; }
+    else if (r.error === 'busy') { st.textContent = '设备正忙，请稍后再试'; st.style.color = '#e5484d'; }
+    else { st.textContent = '搜索请求无效'; st.style.color = '#e5484d'; }
+  } catch (e) { st.textContent = '设备忙，请稍后重试'; st.style.color = '#e5484d'; }
+}
+async function saveCookie() {
+  const v = $('#cookie').value.trim(), st = $('#cookieStatus');
+  try {
+    const r = await (await fetch('/api/cookie', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: v })).json();
+    st.textContent = r.ok ? (v ? 'Cookie 已保存' : 'Cookie 已清除') : '保存失败';
+    st.style.color = r.ok ? '#16a34a' : '#e5484d';
+    if (r.ok) $('#cookie').value = '';
+  } catch (e) { st.textContent = '设备忙，请稍后重试'; st.style.color = '#e5484d'; }
+}
+refresh();
+refreshNet();
+setInterval(refresh, 5000);
+setInterval(refreshNet, 5000);
+fetch('/api/time?t=' + Math.floor(Date.now() / 1000), { method: 'POST' }).catch(() => {});
+</script>
+</body>
+</html>

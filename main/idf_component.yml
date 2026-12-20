@@ -1,0 +1,14 @@
+version: "0.1.0"
+
+dependencies:
+  idf: ">=6.2"
+
+  esp-mosaico-bsp:
+    git: https://github.com/esp-mosaico/esp-mosaico-bsp.git
+    version: "aafebfd503b1701584b6e42fae396e9ff551f697"
+    path: components/esp-mosaico-bsp
+
+  mosaico_nand_storage:
+    git: https://github.com/esp-mosaico/esp-mosaico-bsp.git
+    version: "aafebfd503b1701584b6e42fae396e9ff551f697"
+    path: components/mosaico_nand_storage

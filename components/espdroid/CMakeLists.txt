@@ -1,0 +1,30 @@
+idf_component_register(
+    SRCS
+        "src/ed_gfx.c"
+        "src/ed_prefs.c"
+        "src/ed_books.c"
+        "src/ed_json.c"
+        "src/ed_online.c"
+        "src/ed_assets.c"
+        "src/ed_apk.c"
+        "src/ed_apps.c"
+        "src/ed_ui.c"
+        "src/ed_launcher.c"
+        "src/ed_screen_fanqie.c"
+        "src/ed_screen_manager.c"
+        "src/ed_screen_wireless.c"
+        "src/ed_screen_settings.c"
+        "src/ed_screen_unsupported.c"
+    INCLUDE_DIRS
+        "include"
+        "third_party"
+    EMBED_FILES
+        "assets/font16.bin"
+        "assets/font20.bin"
+        "assets/font24.bin"
+        "assets/books.bin"
+        "assets/ui_icons.bin"
+        "assets/app_icons.bin"
+)
+
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error=format-truncation -Wno-error=format-overflow)

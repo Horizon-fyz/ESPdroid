@@ -1,0 +1,418 @@
+{
+    "ok": true,
+    "pagination": {
+        "page": 1,
+        "size": 50,
+        "total": 1496,
+        "total_pages": 30,
+        "has_prev": false,
+        "has_next": true,
+        "from": 1,
+        "to": 50,
+        "prev": null,
+        "next": "?book=7143038691944959011&size=50&y=2"
+    },
+    "chapters": [
+        {
+            "index": 1,
+            "order": 1,
+            "item_id": "7173216089122439711",
+            "title": "第1章 空屋",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": false
+        },
+        {
+            "index": 2,
+            "order": 2,
+            "item_id": "7173217408294453791",
+            "title": "第2章 说谎",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": false
+        },
+        {
+            "index": 3,
+            "order": 3,
+            "item_id": "7173615024101917184",
+            "title": "第3章 有技术的人",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": false
+        },
+        {
+            "index": 4,
+            "order": 4,
+            "item_id": "7173615518858150414",
+            "title": "第4章 灾难？",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": false
+        },
+        {
+            "index": 5,
+            "order": 5,
+            "item_id": "7174036345160106536",
+            "title": "第5章 医生",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": false
+        },
+        {
+            "index": 6,
+            "order": 6,
+            "item_id": "7174036649100182048",
+            "title": "第6章 警官",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": false
+        },
+        {
+            "index": 7,
+            "order": 7,
+            "item_id": "7174384733579641383",
+            "title": "第7章 赢面",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": false
+        },
+        {
+            "index": 8,
+            "order": 8,
+            "item_id": "7174384955785478686",
+            "title": "第8章 摊牌",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": false
+        },
+        {
+            "index": 9,
+            "order": 9,
+            "item_id": "7174727955141427752",
+            "title": "第9章 难以接受的真相",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": false
+        },
+        {
+            "index": 10,
+            "order": 10,
+            "item_id": "7174728215427514938",
+            "title": "第10章 结束了？",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": false
+        },
+        {
+            "index": 11,
+            "order": 11,
+            "item_id": "7175147347041911356",
+            "title": "第11章 继续吧",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 12,
+            "order": 12,
+            "item_id": "7175147697563927099",
+            "title": "第12章 你们的家乡",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 13,
+            "order": 13,
+            "item_id": "7175520908897944079",
+            "title": "第13章 一场雨",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 14,
+            "order": 14,
+            "item_id": "7175521407520997888",
+            "title": "第14章 雨后见",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 15,
+            "order": 15,
+            "item_id": "7175887957453668901",
+            "title": "第15章 一波未平",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 16,
+            "order": 16,
+            "item_id": "7175888546631418380",
+            "title": "第16章 一波又起",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 17,
+            "order": 17,
+            "item_id": "7176259067000652320",
+            "title": "第17章 羊和狗",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 18,
+            "order": 18,
+            "item_id": "7176259295829623296",
+            "title": "第18章 是非题",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 19,
+            "order": 19,
+            "item_id": "7176601374652793396",
+            "title": "第19章 无所不能",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 20,
+            "order": 20,
+            "item_id": "7176601650042241568",
+            "title": "第20章 寻道",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 21,
+            "order": 21,
+            "item_id": "7177005107865715215",
+            "title": "第21章 腹地",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 22,
+            "order": 22,
+            "item_id": "7177005316209377850",
+            "title": "第22章 店员",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 23,
+            "order": 23,
+            "item_id": "7177386477654180387",
+            "title": "第23章 交易",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 24,
+            "order": 24,
+            "item_id": "7177386691639345720",
+            "title": "第24章 离群",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 25,
+            "order": 25,
+            "item_id": "7177771974037340707",
+            "title": "第25章 分歧点",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 26,
+            "order": 26,
+            "item_id": "7177772137724248610",
+            "title": "第26章 死者",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 27,
+            "order": 27,
+            "item_id": "7178114585374196280",
+            "title": "第27章 愚蠢",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 28,
+            "order": 28,
+            "item_id": "7178115529260040762",
+            "title": "第28章 分道扬镳",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 29,
+            "order": 29,
+            "item_id": "7178515264781156897",
+            "title": "第29章 谜团",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 30,
+            "order": 30,
+            "item_id": "7178515502145208869",
+            "title": "第30章 人鼠",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 31,
+            "order": 31,
+            "item_id": "7178851502831141431",
+            "title": "第31章 鼠类游戏",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 32,
+            "order": 32,
+            "item_id": "7178854673225351717",
+            "title": "第32章 赌命",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 33,
+            "order": 33,
+            "item_id": "7179235334029476392",
+            "title": "第33章 雀跃",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 34,
+            "order": 34,
+            "item_id": "7179235508386529827",
+            "title": "第34章 我的战术",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 35,
+            "order": 35,
+            "item_id": "7179597681915134464",
+            "title": "第35章 传单是什么",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 36,
+            "order": 36,
+            "item_id": "7179598415683944975",
+            "title": "第36章 地牛",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 37,
+            "order": 37,
+            "item_id": "7179989118384865829",
+            "title": "第37章 分队",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 38,
+            "order": 38,
+            "item_id": "7179989337487245880",
+            "title": "第38章 黑色来客",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 39,
+            "order": 39,
+            "item_id": "7180305803138564664",
+            "title": "第39章 铁板",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 40,
+            "order": 40,
+            "item_id": "7180306214759170593",
+            "title": "第40章 二八定律",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 41,
+            "order": 41,
+            "item_id": "7180528145358520869",
+            "title": "第41章 我母鸡啊",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 42,
+            "order": 42,
+            "item_id": "7180686873298534969",
+            "title": "第42章 趋利避害",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 43,
+            "order": 43,
+            "item_id": "7181081397883470371",
+            "title": "第43章 二十秒",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 44,
+            "order": 44,
+            "item_id": "7181082688710214184",
+            "title": "第44章 张山",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 45,
+            "order": 45,
+            "item_id": "7181466093352354341",
+            "title": "第45章 擒贼擒王",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 46,
+            "order": 46,
+            "item_id": "7181466428376416808",
+            "title": "第46章 一山二虎",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 47,
+            "order": 47,
+            "item_id": "7181805893581799971",
+            "title": "第47章 逃离",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 48,
+            "order": 48,
+            "item_id": "7181826700060131840",
+            "title": "第48章 收获",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 49,
+            "order": 49,
+            "item_id": "7182886288109306425",
+            "title": "第49章 因特网",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        },
+        {
+            "index": 50,
+            "order": 50,
+            "item_id": "7182886411417158159",
+            "title": "第50章 熊掌",
+            "volume": "第一卷：我听到了你们",
+            "is_lock": true
+        }
+    ]
+}
+{"code":200,"message":"执行成功"}
