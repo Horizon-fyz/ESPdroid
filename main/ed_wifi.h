@@ -23,6 +23,7 @@ const char *ed_wifi_sta_ip(void);
 const char *ed_wifi_sta_ssid(void);
 char *ed_wifi_http_get(const char *url, int *out_len, int timeout_ms);
 int ed_wifi_scan(ed_wifi_ap_t *out, int max);
+int ed_wifi_scan_device(ed_wifi_ap_t *out, int max);
 
 #ifdef __cplusplus
 }

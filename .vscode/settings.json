@@ -1,5 +1,5 @@
 {
-    "idf.currentSetup": "F:\\.espressif\\v5.5.4\\esp-idf",
+    "idf.currentSetup": "C:/Espressif/frameworks/esp-idf-v5.5.4/",
     "idf.openOcdConfigs": [
         "board/esp32s3-builtin.cfg"
     ],

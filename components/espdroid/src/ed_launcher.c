@@ -133,10 +133,9 @@ void ed_ui_launcher_refresh(void)
     }
     static const struct { const char *id, *label, *icon; } builtins[] = {
         {"manager", "应用管理", "manager"},
-        {"wireless", "无线网络", "wireless"},
         {"settings", "设置", "settings"},
     };
-    for (int i = 0; i < 3 && s_count < LAUNCHER_MAX; i++) {
+    for (int i = 0; i < 2 && s_count < LAUNCHER_MAX; i++) {
         launcher_item_t *it = &s_items[s_count++];
         memset(it, 0, sizeof(*it));
         snprintf(it->ui_id, sizeof(it->ui_id), "%s", builtins[i].id);

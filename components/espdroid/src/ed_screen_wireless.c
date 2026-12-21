@@ -558,7 +558,14 @@ static void draw_list(ed_canvas_t *cv)
         ed_fill_circle(cv, 240, W_HDR + 78, 22, ed_rgb(0xF5E9E4));
         ed_icon_draw_center(cv, "wifi", 240, W_HDR + 78, 24, ed_rgb(W_RED), 255);
         ed_text_draw_center(cv, 240, W_HDR + 112, t20, ed_rgb(W_TEXT), "扫描失败");
-        ed_text_draw_center(cv, 240, W_HDR + 142, t16, ed_rgb(W_MUTED), "请确认 Wi-Fi 已开启后重试");
+        int rc = ed_ui_scan_result();
+        if (rc < 0) {
+            char code[64];
+            snprintf(code, sizeof(code), "请稍后重试（错误码 0x%X）", -rc);
+            ed_text_draw_center(cv, 240, W_HDR + 142, t16, ed_rgb(W_MUTED), code);
+        } else {
+            ed_text_draw_center(cv, 240, W_HDR + 142, t16, ed_rgb(W_MUTED), "请稍后重试");
+        }
         ed_fill_round_rect(cv, 160, W_HDR + 216, 160, 40, 10, ed_rgb(W_ACCENT));
         ed_text_draw_center(cv, 240, W_HDR + 216 + (40 - t16->line_height) / 2, t16, ed_rgb(0xFFFFFF), "重新扫描");
         return;

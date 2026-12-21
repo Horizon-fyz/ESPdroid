@@ -1108,7 +1108,7 @@ static void draw_store(ed_canvas_t *cv)
 
 static int mine_content_height(void)
 {
-    return 6 + 84 + 12 + 92 + 12 + 64 + 12 + 144 + 12 + 116 + 16;
+    return 6 + 84 + 12 + 64 + 12 + 144 + 12 + 116 + 16;
 }
 
 static void draw_mine(ed_canvas_t *cv)
@@ -1125,24 +1125,8 @@ static void draw_mine(ed_canvas_t *cv)
     ed_text_draw(cv, 98, y + 44, t16, ed_rgb(FQ_MUTED), "ESP-Droid 在线阅读版");
     ed_appicon_draw(cv, "tomato", 408, y + 22, 40);
 
-    /* network card (primary action) */
-    y += 84 + 12;
-    ed_fill_round_rect(cv, 16, y, 448, 92, 14, ed_rgb(FQ_CARD));
-    ed_stroke_round_rect(cv, 16, y, 448, 92, 14, 1, ed_rgb(FQ_LINE), 255);
-    bool sta = ed_online_online();
-    const char *ssid = (ed_sys.sta_ssid && ed_sys.sta_ssid()) ? ed_sys.sta_ssid() : "";
-    const char *ip = (ed_sys.sta_ip && ed_sys.sta_ip()) ? ed_sys.sta_ip() : "";
-    ed_text_draw(cv, 32, y + 12, t16, ed_rgb(FQ_MUTED), "网络与书城");
-    ed_fill_circle(cv, 38, y + 50, 4, ed_rgb(sta ? 0x1E8E5A : 0xBFB9B0));
-    ed_text_draw(cv, 52, y + 36, t20, ed_rgb(FQ_TEXT), sta ? "家庭 Wi-Fi 已连接" : "未连接家庭 Wi-Fi");
-    char sub[128];
-    if (sta) snprintf(sub, sizeof(sub), "%s · %s", ssid[0] ? ssid : "Wi-Fi", ip[0] ? ip : "");
-    else snprintf(sub, sizeof(sub), "点击选择网络并输入密码连接");
-    ed_text_draw_ellipsis(cv, 32, y + 64, t16, ed_rgb(FQ_MUTED), sub, 370);
-    ed_icon_draw(cv, "arrow_right", 444, y + 34, 24, ed_rgb(0xB0AAA0), 255);
-
     /* stats */
-    y += 92 + 12;
+    y += 84 + 12;
     ed_fill_round_rect(cv, 16, y, 448, 64, 14, ed_rgb(FQ_CARD));
     ed_stroke_round_rect(cv, 16, y, 448, 64, 14, 1, ed_rgb(FQ_LINE), 255);
     int books = shelf_total();
@@ -2077,12 +2061,8 @@ static void fq_touch(int x, int y, int phase)
                 }
             }
         } else if (s.page == FQ_HOME && s.tab == TAB_MINE) {
-            if (sub_y >= 102 && sub_y < 194) {
-                ed_ui_launch("wireless", NULL, "wifi");
-                return;
-            }
-            if (sub_y >= 282 && sub_y < 426) {
-                int row = (sub_y - 282) / 48;
+            if (sub_y >= 178 && sub_y < 322) {
+                int row = (sub_y - 178) / 48;
                 if (row == 0) {
                     s.theme = (s.theme + 1) % 3;
                     ed_prefs_set_int("fq_theme", s.theme);

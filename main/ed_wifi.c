@@ -36,6 +36,8 @@ static httpd_handle_t s_server;
 static volatile bool s_ap_started;
 static volatile bool s_http_running;
 static volatile bool s_wifi_started;
+static volatile bool s_sta_started;
+static volatile bool s_scanning;
 static volatile bool s_sta_connected;
 static volatile bool s_sta_wanted;
 static bool s_ap_wanted;
@@ -44,6 +46,8 @@ static char s_ip[24] = "192.168.4.1";
 static char s_sta_ssid[40];
 static char s_sta_pass[72];
 static char s_sta_ip[24];
+static wifi_config_t s_ap_cfg;
+static bool s_ap_cfg_valid;
 
 static portMUX_TYPE s_req_lock = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_req_pending;
@@ -88,11 +92,17 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             s_ap_started = false;
             ESP_LOGI(TAG, "AP stopped");
         } else if (id == WIFI_EVENT_STA_START) {
-            if (s_sta_wanted && s_sta_ssid[0]) esp_wifi_connect();
+            s_sta_started = true;
+            if (!s_scanning && s_sta_wanted && s_sta_ssid[0]) esp_wifi_connect();
+        } else if (id == WIFI_EVENT_STA_STOP) {
+            s_sta_started = false;
+            s_sta_connected = false;
+            s_sta_ip[0] = 0;
         } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
             s_sta_connected = false;
             s_sta_ip[0] = 0;
-            if (s_sta_wanted && s_sta_ssid[0] && s_wifi_started) {
+            /* 扫描期间不要自动重连，否则会打断/中止扫描（ESP_ERR_WIFI_STATE） */
+            if (!s_scanning && s_sta_wanted && s_sta_ssid[0] && s_wifi_started) {
                 esp_wifi_connect();
             }
         }
@@ -109,6 +119,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     }
 }
 
+/* 失败返回负的错误码（屏幕会显示 0xXXXX），便于真机定位 */
 static int ensure_core(void)
 {
     if (!s_nvs_ok) {
@@ -118,27 +129,28 @@ static int ensure_core(void)
             ret = nvs_flash_init();
         }
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "nvs init failed: %s", esp_err_to_name(ret));
-            return -1;
+            ESP_LOGE(TAG, "nvs init failed: %s (0x%x)", esp_err_to_name(ret), ret);
+            return -0x1001;
         }
         s_nvs_ok = true;
     }
     if (!s_netif_ok) {
+        /* 与官方 examples/wifi/scan 一致：先初始化 netif 与默认事件循环，只创建 STA netif；
+           AP netif 在真正开启热点时再创建 */
         esp_err_t ret = esp_netif_init();
         if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
-            ESP_LOGE(TAG, "netif init failed: %s", esp_err_to_name(ret));
-            return -1;
+            ESP_LOGE(TAG, "netif init failed: %s (0x%x)", esp_err_to_name(ret), ret);
+            return -0x1002;
         }
         ret = esp_event_loop_create_default();
         if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
-            ESP_LOGE(TAG, "event loop failed: %s", esp_err_to_name(ret));
-            return -1;
+            ESP_LOGE(TAG, "event loop failed: %s (0x%x)", esp_err_to_name(ret), ret);
+            return -0x1003;
         }
-        s_ap_netif = esp_netif_create_default_wifi_ap();
         s_sta_netif = esp_netif_create_default_wifi_sta();
-        if (!s_ap_netif || !s_sta_netif) {
-            ESP_LOGE(TAG, "create wifi netif failed");
-            return -1;
+        if (!s_sta_netif) {
+            ESP_LOGE(TAG, "create sta netif failed");
+            return -0x1004;
         }
         s_netif_ok = true;
     }
@@ -146,14 +158,26 @@ static int ensure_core(void)
         wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
         esp_err_t ret = esp_wifi_init(&init_cfg);
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "wifi init failed: %s", esp_err_to_name(ret));
-            return -1;
+            ESP_LOGE(TAG, "wifi init failed: %s (0x%x)", esp_err_to_name(ret), ret);
+            return -0x1006;
         }
         esp_wifi_set_storage(WIFI_STORAGE_RAM);
         esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL, NULL);
         esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL, NULL);
         esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_LOST_IP, wifi_event_handler, NULL, NULL);
         s_driver_ok = true;
+        ESP_LOGI(TAG, "wifi driver initialized");
+    }
+    return 0;
+}
+
+static int ensure_ap_netif(void)
+{
+    if (s_ap_netif) return 0;
+    s_ap_netif = esp_netif_create_default_wifi_ap();
+    if (!s_ap_netif) {
+        ESP_LOGE(TAG, "create ap netif failed");
+        return -0x1005;
     }
     return 0;
 }
@@ -483,23 +507,41 @@ static esp_err_t delete_post(httpd_req_t *req)
     return send_sb(req, &sb);
 }
 
-int ed_wifi_scan(ed_wifi_ap_t *out, int max)
+static void wait_sta_started(void)
 {
-    if (ensure_core() != 0 || !s_wifi_started || !out || max <= 0) return -1;
-    wifi_scan_config_t sc;
-    memset(&sc, 0, sizeof(sc));
-    sc.show_hidden = false;
-    if (esp_wifi_scan_start(&sc, true) != ESP_OK) return -1;
+    for (int i = 0; i < 300 && !s_sta_started; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+static int scan_collect(ed_wifi_ap_t *out, int max)
+{
     uint16_t num = 0;
-    esp_wifi_scan_get_ap_num(&num);
-    if (num == 0) return 0;
+    esp_err_t err = esp_wifi_scan_get_ap_num(&num);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "scan: get_ap_num failed: %s (0x%x)", esp_err_to_name(err), err);
+        esp_wifi_clear_ap_list();
+        return -0x3001;
+    }
+    ESP_LOGI(TAG, "scan: total %u AP(s)", (unsigned)num);
+    if (num == 0) {
+        esp_wifi_clear_ap_list();
+        return 0;
+    }
     if (num > 30) num = 30;
     wifi_ap_record_t *recs = (wifi_ap_record_t *)calloc(num, sizeof(wifi_ap_record_t));
-    if (!recs) return -1;
+    if (!recs) {
+        ESP_LOGE(TAG, "scan: no memory for %u records", (unsigned)num);
+        esp_wifi_clear_ap_list();
+        return -0x3002;
+    }
     uint16_t got = num;
-    if (esp_wifi_scan_get_ap_records(&got, recs) != ESP_OK) {
+    err = esp_wifi_scan_get_ap_records(&got, recs);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "scan: get_ap_records failed: %s (0x%x)", esp_err_to_name(err), err);
         free(recs);
-        return -1;
+        esp_wifi_clear_ap_list();
+        return -0x3003;
     }
     for (int i = 0; i < (int)got; i++) {
         for (int j = i + 1; j < (int)got; j++) {
@@ -510,26 +552,121 @@ int ed_wifi_scan(ed_wifi_ap_t *out, int max)
             }
         }
     }
-    int n = 0;
-    for (int i = 0; i < (int)got && n < max; i++) {
+    int count = 0;
+    for (int i = 0; i < (int)got && count < max; i++) {
         char name[33];
         snprintf(name, sizeof(name), "%.32s", (const char *)recs[i].ssid);
         if (!name[0]) continue;
         bool dup = false;
-        for (int k = 0; k < n; k++) {
+        for (int k = 0; k < count; k++) {
             if (strcmp(out[k].ssid, name) == 0) {
                 dup = true;
                 break;
             }
         }
         if (dup) continue;
-        snprintf(out[n].ssid, sizeof(out[n].ssid), "%s", name);
-        out[n].rssi = recs[i].rssi;
-        out[n].auth = (int)recs[i].authmode;
-        n++;
+        snprintf(out[count].ssid, sizeof(out[count].ssid), "%s", name);
+        out[count].rssi = recs[i].rssi;
+        out[count].auth = (int)recs[i].authmode;
+        count++;
     }
     free(recs);
-    return n;
+    return count;
+}
+
+/* 照搬官方 examples/wifi/scan/main/scan.c 的流程：
+   STA 模式 -> esp_wifi_start() -> esp_wifi_scan_start(NULL, true)
+   -> esp_wifi_scan_get_ap_num() -> esp_wifi_scan_get_ap_records()
+   扫描结束后再恢复热点 / 已保存的联网配置 */
+static int scan_impl(ed_wifi_ap_t *out, int max)
+{
+    if (!out || max <= 0) return -0x0001;
+    int rc = ensure_core();
+    if (rc != 0) return rc;
+
+    const bool restore_ap = s_ap_wanted && s_ap_cfg_valid;
+    const bool restore_sta = s_sta_wanted && s_sta_ssid[0] != 0;
+
+    s_scanning = true;
+    /* 先停掉原有射频，干净地从 STA 模式开始扫描 */
+    if (s_wifi_started) {
+        esp_wifi_stop();
+        s_wifi_started = false;
+    }
+    s_sta_started = false;
+    s_ap_started = false;
+    s_sta_connected = false;
+    s_sta_ip[0] = 0;
+
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "scan: set_mode failed: %s (0x%x)", esp_err_to_name(err), err);
+        rc = -(0x1007 | ((int)err & 0xFF));
+        goto restore;
+    }
+    err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "scan: start failed: %s (0x%x)", esp_err_to_name(err), err);
+        rc = -(0x1009 | ((int)err & 0xFF));
+        goto restore;
+    }
+    s_wifi_started = true;
+    wait_sta_started();
+    ESP_LOGI(TAG, "scan: start scan (sta_started=%d)", s_sta_started ? 1 : 0);
+
+    err = esp_wifi_scan_start(NULL, true);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "scan_start failed: %s (0x%x)", esp_err_to_name(err), err);
+        rc = -(0x2000 | ((int)err & 0xFFF));
+    } else {
+        rc = scan_collect(out, max);
+    }
+
+restore:
+    s_scanning = false;
+    if (restore_ap) {
+        /* 恢复热点 + STA 配置，重新以 APSTA 启动 */
+        if (s_wifi_started) {
+            esp_wifi_stop();
+            s_wifi_started = false;
+        }
+        s_sta_started = false;
+        s_ap_started = false;
+        s_sta_connected = false;
+        if (esp_wifi_set_mode(WIFI_MODE_APSTA) == ESP_OK) {
+            if (restore_sta) apply_sta_config();
+            esp_wifi_set_config(WIFI_IF_AP, &s_ap_cfg);
+            if (esp_wifi_start() == ESP_OK) {
+                s_wifi_started = true;
+            } else {
+                ESP_LOGE(TAG, "scan: restore APSTA start failed");
+            }
+        } else {
+            ESP_LOGE(TAG, "scan: restore APSTA mode failed");
+        }
+    } else if (restore_sta) {
+        /* 保持 STA 运行，重新应用配置并发起连接 */
+        if (apply_sta_config() == ESP_OK && s_wifi_started) {
+            esp_wifi_connect();
+        }
+    } else if (s_wifi_started) {
+        /* 既不连网也不开热点：关闭射频省电 */
+        esp_wifi_stop();
+        s_wifi_started = false;
+    }
+    if (rc >= 0) ESP_LOGI(TAG, "scan: done, %d AP(s)", rc);
+    else ESP_LOGE(TAG, "scan: failed (code 0x%X)", -rc);
+    return rc;
+}
+
+int ed_wifi_scan(ed_wifi_ap_t *out, int max)
+{
+    return scan_impl(out, max);
+}
+
+int ed_wifi_scan_device(ed_wifi_ap_t *out, int max)
+{
+    return scan_impl(out, max);
 }
 
 static esp_err_t net_get(httpd_req_t *req)
@@ -664,7 +801,10 @@ static esp_err_t start_http(void)
 int ed_wifi_start_ap(void)
 {
     if (s_ap_started && s_http_running) return 0;
-    if (ensure_core() != 0) return -1;
+    int rc = ensure_core();
+    if (rc != 0) return rc;
+    rc = ensure_ap_netif();
+    if (rc != 0) return rc;
     uint8_t mac[6] = {0};
     if (esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP) != ESP_OK) {
         esp_wifi_get_mac(WIFI_IF_AP, mac);
@@ -679,6 +819,8 @@ int ed_wifi_start_ap(void)
     wcfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
     wcfg.ap.max_connection = 4;
     wcfg.ap.pmf_cfg.required = false;
+    s_ap_cfg = wcfg;
+    s_ap_cfg_valid = true;
     s_ap_wanted = true;
     esp_wifi_set_mode(WIFI_MODE_APSTA);
     if (s_sta_ssid[0]) apply_sta_config();
@@ -746,7 +888,11 @@ const char *ed_wifi_ip(void)
 
 void ed_wifi_boot(void)
 {
-    if (ensure_core() != 0) return;
+    int rc = ensure_core();
+    if (rc != 0) {
+        ESP_LOGE(TAG, "boot: wifi init failed (code 0x%X)", -rc);
+        return;
+    }
     const char *ssid = ed_prefs_get("wifi_ssid", "");
     const char *pass = ed_prefs_get("wifi_pass", "");
     if (!ssid || !ssid[0]) return;
@@ -766,7 +912,15 @@ void ed_wifi_boot(void)
 int ed_wifi_sta_connect(const char *ssid, const char *pass)
 {
     if (!ssid || !ssid[0]) return -1;
-    if (ensure_core() != 0) return -1;
+    int rc = ensure_core();
+    if (rc != 0) {
+        ESP_LOGE(TAG, "sta connect: init failed (code 0x%X)", -rc);
+        return rc;
+    }
+    if (s_ap_wanted) {
+        rc = ensure_ap_netif();
+        if (rc != 0) return rc;
+    }
     snprintf(s_sta_ssid, sizeof(s_sta_ssid), "%s", ssid);
     snprintf(s_sta_pass, sizeof(s_sta_pass), "%s", pass ? pass : "");
     ed_prefs_set("wifi_ssid", s_sta_ssid);
@@ -775,10 +929,22 @@ int ed_wifi_sta_connect(const char *ssid, const char *pass)
     s_sta_connected = false;
     s_sta_ip[0] = 0;
     wifi_mode_t mode = s_ap_wanted ? WIFI_MODE_APSTA : WIFI_MODE_STA;
-    if (esp_wifi_set_mode(mode) != ESP_OK) return -1;
-    if (apply_sta_config() != ESP_OK) return -1;
+    esp_err_t err = esp_wifi_set_mode(mode);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "sta connect: set_mode failed: %s (0x%x)", esp_err_to_name(err), err);
+        return -1;
+    }
+    err = apply_sta_config();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "sta connect: set_config failed: %s (0x%x)", esp_err_to_name(err), err);
+        return -1;
+    }
     if (!s_wifi_started) {
-        if (esp_wifi_start() != ESP_OK) return -1;
+        err = esp_wifi_start();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "sta connect: start failed: %s (0x%x)", esp_err_to_name(err), err);
+            return -1;
+        }
         s_wifi_started = true;
     } else {
         esp_wifi_disconnect();

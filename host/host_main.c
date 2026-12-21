@@ -75,6 +75,48 @@ static int host_sta_connect(const char *ssid, const char *pass)
     return 0;
 }
 
+static ed_hw_status_t s_hw = {
+    .battery_ok = true,
+    .charging = false,
+    .battery_pct = 78,
+    .battery_mv = 3980,
+    .battery_ma = 120,
+    .battery_temp_x10 = 312,
+    .remaining_mah = 61,
+    .health_pct = 95,
+    .imu_ok = true,
+    .accel = {0.02f, -0.01f, 1.00f},
+    .gyro = {0.1f, -0.2f, 0.0f},
+    .mag_ok = {true, true},
+    .mag = {{12.0f, -30.0f, 48.0f}, {-8.0f, 21.0f, 45.0f}},
+    .heading_deg = 128,
+    .audio_ok = true,
+    .mic_ok = true,
+    .audio_busy = 0,
+    .volume = 55,
+    .subboard_ok = true,
+    .sub_left = true,
+    .sub_right = false,
+    .led_supported = false,
+    .led_on = false,
+    .board_v1_2 = true,
+    .board_rev = "V1.2",
+};
+static const ed_hw_status_t *host_hw_status(void) { return &s_hw; }
+static int host_hw_activate(int mask) { return mask; }
+static void host_hw_deactivate(int mask) { (void)mask; }
+static void host_haptic(int percent, int ms) { (void)percent; (void)ms; }
+static int host_sound(int ev) { (void)ev; return 0; }
+static int host_set_volume(int pct)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    s_hw.volume = pct;
+    ed_prefs_set_int("volume", pct);
+    return 0;
+}
+static void host_power_off(void) {}
+
 static char *load_fixture_file(const char *name, int *out_len)
 {
     char path[256];
@@ -342,6 +384,13 @@ int main(int argc, char **argv)
     ed_sys.http_get = host_http_get;
     ed_sys.sta_scan = host_sta_scan;
     ed_sys.sta_connect = host_sta_connect;
+    ed_sys.hw_status = host_hw_status;
+    ed_sys.hw_activate = host_hw_activate;
+    ed_sys.hw_deactivate = host_hw_deactivate;
+    ed_sys.haptic = host_haptic;
+    ed_sys.sound_play = host_sound;
+    ed_sys.set_volume = host_set_volume;
+    ed_sys.power_off = host_power_off;
     ed_sys.storage_info = host_storage;
     ed_sys.restart = host_restart;
     ed_sys.take_request = host_take_request;
@@ -349,6 +398,7 @@ int main(int argc, char **argv)
     ed_ensure_dirs();
     ed_assets_init(&assets);
     ed_prefs_init("host_data/prefs.txt");
+    s_hw.volume = ed_prefs_get_int("volume", 55);
     ed_online_init();
 
     for (int i = 1; i < argc; i++) {
@@ -489,6 +539,31 @@ int main(int argc, char **argv)
     shot("17_settings");
     drag(60, 360, 60, 160, 10);
     shot("18_settings_scrolled");
+    ed_ui_home();
+
+    /* hardware / peripherals */
+    ed_ui_launch("hardware", NULL, NULL);
+    tick_ms(150);
+    shot("32_hardware_power_audio");
+    drag(240, 380, 240, 110, 10);
+    shot("33_hardware_sensors");
+    drag(240, 380, 240, 100, 10);
+    shot("34_hardware_io");
+    ed_ui_home();
+
+    /* Android-style settings subpages */
+    ed_ui_launch("settings", NULL, NULL);
+    tap(240, 245);
+    shot("35_settings_display");
+    ed_ui_key_back();
+    tap(240, 303);
+    shot("36_settings_sound");
+    ed_ui_key_back();
+    tap(240, 360);
+    shot("37_settings_battery");
+    ed_ui_key_back();
+    drag(240, 400, 240, 240, 10);
+    shot("38_settings_system_tab");
     ed_ui_home();
 
     /* unsupported */

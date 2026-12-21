@@ -40,6 +40,7 @@ extern const ed_app_ui_t ed_ui_fanqie;
 extern const ed_app_ui_t ed_ui_manager;
 extern const ed_app_ui_t ed_ui_wireless;
 extern const ed_app_ui_t ed_ui_settings;
+extern const ed_app_ui_t ed_ui_hardware;
 extern const ed_app_ui_t ed_ui_unsupported;
 void ed_ui_launcher_enter(void);
 void ed_ui_launcher_exit(void);
@@ -88,6 +89,7 @@ void ed_fanqie_net_done(int kind, int ok);
 /* notice for on-device Wi-Fi scan */
 void ed_wireless_net_done(int ok);
 const ed_wifi_ap_t *ed_ui_scan_aps(int *count);
+int ed_ui_scan_result(void);
 
 /* search request queued from the device web page */
 void ed_ui_request_web_search(const char *keyword);

@@ -9,6 +9,7 @@
 #include "driver/gpio.h"
 #include "ed_apps.h"
 #include "ed_assets.h"
+#include "ed_hw.h"
 #include "ed_online.h"
 #include "ed_sys.h"
 #include "ed_ui.h"
@@ -102,7 +103,43 @@ static int cb_get_brightness(void)
 
 static int cb_battery(void)
 {
-    return -1;
+    const ed_hw_status_t *hw = ed_hw_status();
+    return (hw && hw->battery_ok) ? hw->battery_pct : -1;
+}
+
+static const ed_hw_status_t *cb_hw_status(void)
+{
+    return ed_hw_status();
+}
+
+static int cb_hw_activate(int mask)
+{
+    return ed_hw_activate(mask);
+}
+
+static void cb_hw_deactivate(int mask)
+{
+    ed_hw_deactivate(mask);
+}
+
+static void cb_haptic(int percent, int ms)
+{
+    ed_hw_haptic(percent, ms);
+}
+
+static int cb_sound(int event)
+{
+    return ed_hw_sound(event);
+}
+
+static int cb_volume(int pct)
+{
+    return ed_hw_set_volume(pct);
+}
+
+static void cb_power_off(void)
+{
+    ed_hw_power_off();
 }
 
 static bool cb_wifi_active(void)
@@ -152,7 +189,7 @@ static char *cb_http_get(const char *url, int *out_len, int timeout_ms)
 
 static int cb_sta_scan(ed_wifi_ap_t *out, int max)
 {
-    return ed_wifi_scan(out, max);
+    return ed_wifi_scan_device(out, max);
 }
 
 static int cb_sta_connect(const char *ssid, const char *pass)
@@ -233,6 +270,7 @@ static void poll_buttons(void)
     if (ai == 0 && !s_ai_down) {
         s_ai_down = true;
         s_ai_down_tick = xTaskGetTickCount();
+        if (ed_prefs_get_int("haptic", 0)) ed_hw_haptic(40, 12);
     } else if (ai != 0 && s_ai_down) {
         s_ai_down = false;
         uint32_t held = pdTICKS_TO_MS(xTaskGetTickCount() - s_ai_down_tick);
@@ -329,6 +367,13 @@ static void setup_sys(void)
     ed_sys.http_get = cb_http_get;
     ed_sys.sta_scan = cb_sta_scan;
     ed_sys.sta_connect = cb_sta_connect;
+    ed_sys.hw_status = cb_hw_status;
+    ed_sys.hw_activate = cb_hw_activate;
+    ed_sys.hw_deactivate = cb_hw_deactivate;
+    ed_sys.haptic = cb_haptic;
+    ed_sys.sound_play = cb_sound;
+    ed_sys.set_volume = cb_volume;
+    ed_sys.power_off = cb_power_off;
     ed_sys.storage_info = cb_storage_info;
     ed_sys.restart = cb_restart;
     ed_sys.take_request = cb_take_request;
@@ -416,7 +461,8 @@ void app_main(void)
     ed_prefs_init(pref_path);
     ed_online_init();
     ed_wifi_boot();
-    boot_show(56, "正在载入系统组件…");
+    boot_show(56, "正在初始化音频与传感器…");
+    ed_hw_init();
 
     ed_apps_init();
     buttons_init();
@@ -438,6 +484,7 @@ void app_main(void)
         }
         poll_touch();
         poll_buttons();
+        ed_hw_tick();
         TickType_t now = xTaskGetTickCount();
         uint32_t dt = pdTICKS_TO_MS(now - last);
         last = now;

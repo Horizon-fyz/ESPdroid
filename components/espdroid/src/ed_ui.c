@@ -5,6 +5,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -13,13 +14,23 @@
 #define COL_ACCENT 0xFF6B3D
 
 static const ed_app_ui_t *const s_ui_list[] = {
-    &ed_ui_fanqie, &ed_ui_manager, &ed_ui_wireless, &ed_ui_settings, &ed_ui_unsupported,
+    &ed_ui_fanqie, &ed_ui_manager, &ed_ui_wireless, &ed_ui_settings, &ed_ui_hardware, &ed_ui_unsupported,
 };
 
 static const ed_app_ui_t *s_cur_ui;
 static ed_app_t s_cur_app;
 static bool s_has_cur_app;
 static char s_cur_arg[96];
+
+typedef struct {
+    const ed_app_ui_t *ui;
+    ed_app_t app;
+    bool has_app;
+    char arg[96];
+} nav_frame_t;
+static nav_frame_t s_nav_stack[4];
+static int s_nav_depth;
+static bool s_no_push;
 static bool s_recents_open;
 static bool s_dirty = true;
 static int s_nav_down = -1;
@@ -43,12 +54,18 @@ static char s_web_search[72];
 
 static ed_wifi_ap_t s_scan_aps[12];
 static int s_scan_ap_count;
+static int s_scan_rc;
 static uint32_t s_fade_ms;
 
 static void start_fade(void)
 {
     s_fade_ms = 170;
     s_dirty = true;
+}
+
+int ed_ui_scan_result(void)
+{
+    return s_scan_rc;
 }
 
 const ed_wifi_ap_t *ed_ui_scan_aps(int *count)
@@ -124,6 +141,8 @@ void ed_ui_init(void)
 {
     s_cur_ui = NULL;
     s_has_cur_app = false;
+    s_nav_depth = 0;
+    s_no_push = false;
     s_recents_open = false;
     s_toast[0] = 0;
     s_busy = false;
@@ -138,6 +157,14 @@ void ed_ui_launch(const char *ui_id, const ed_app_t *app, const char *arg)
     if (!ui_id) return;
     const ed_app_ui_t *ui = find_ui(ui_id);
     if (!ui) ui = &ed_ui_unsupported;
+    /* 应用内跳转（如 设置 → 网络 / 硬件）压栈，返回键回到上一级 */
+    if (s_cur_ui && s_cur_ui != ui && !s_no_push && s_nav_depth < 4) {
+        nav_frame_t *f = &s_nav_stack[s_nav_depth++];
+        f->ui = s_cur_ui;
+        f->app = s_cur_app;
+        f->has_app = s_has_cur_app;
+        snprintf(f->arg, sizeof(f->arg), "%s", s_cur_arg);
+    }
     if (s_cur_ui && s_cur_ui->exit) s_cur_ui->exit();
     s_cur_ui = ui;
     if (app) {
@@ -155,6 +182,23 @@ void ed_ui_launch(const char *ui_id, const ed_app_t *app, const char *arg)
     start_fade();
 }
 
+static void nav_pop(void)
+{
+    if (s_nav_depth <= 0) {
+        ed_ui_home();
+        return;
+    }
+    if (s_cur_ui && s_cur_ui->exit) s_cur_ui->exit();
+    nav_frame_t f = s_nav_stack[--s_nav_depth];
+    s_cur_ui = f.ui;
+    s_cur_app = f.app;
+    s_has_cur_app = f.has_app;
+    snprintf(s_cur_arg, sizeof(s_cur_arg), "%s", f.arg);
+    s_recents_open = false;
+    if (s_cur_ui && s_cur_ui->enter) s_cur_ui->enter(s_has_cur_app ? &s_cur_app : NULL, s_cur_arg);
+    start_fade();
+}
+
 void ed_ui_home(void)
 {
     if (s_cur_ui) {
@@ -162,6 +206,7 @@ void ed_ui_home(void)
         s_cur_ui = NULL;
         s_has_cur_app = false;
     }
+    s_nav_depth = 0;
     s_recents_open = false;
     ed_ui_launcher_refresh();
     start_fade();
@@ -270,6 +315,7 @@ void ed_ui_process_pending_net(void)
         ok = ed_online_load_chapter(arg, num);
     } else if (kind == ED_NET_WIFI_SCAN) {
         int n = ed_sys.sta_scan ? ed_sys.sta_scan(s_scan_aps, 12) : -1;
+        s_scan_rc = n;
         s_scan_ap_count = n > 0 ? n : 0;
         ed_wireless_net_done(n >= 0 ? 1 : 0);
         s_dirty = true;
@@ -320,6 +366,8 @@ void ed_ui_key_back(void)
     if (!s_cur_ui) return;
     if (s_cur_ui->back && s_cur_ui->back()) {
         start_fade();
+    } else if (s_nav_depth > 0) {
+        nav_pop();
     } else {
         ed_ui_home();
     }
@@ -345,9 +393,22 @@ static void trigger_nav(int zone)
     else if (zone == 2) ed_ui_key_recents();
 }
 
+static int s_gest_x, s_gest_y;
+static bool s_gest_moved;
+
 void ed_ui_touch(int x, int y, int phase)
 {
     if (s_busy) return;
+    if (phase == ED_TOUCH_DOWN) {
+        s_gest_x = x;
+        s_gest_y = y;
+        s_gest_moved = false;
+        if (ed_sys.haptic && ed_prefs_get_int("haptic", 0)) ed_sys.haptic(32, 10);
+    } else if (phase == ED_TOUCH_MOVE) {
+        if (abs(x - s_gest_x) > 14 || abs(y - s_gest_y) > 14) s_gest_moved = true;
+    } else if (phase == ED_TOUCH_UP) {
+        if (!s_gest_moved && ed_sys.sound_play && ed_prefs_get_int("sound", 0)) ed_sys.sound_play(ED_SND_TAP);
+    }
     if (y >= ED_SCREEN_H - ED_NAV_H) {
         int zone = -1;
         if (x < 180) zone = 0;
@@ -390,7 +451,10 @@ void ed_ui_touch(int x, int y, int phase)
                     if (phase == ED_TOUCH_UP) {
                         recent_t r = s_recents[i];
                         const ed_app_t *app = r.package[0] ? ed_apps_find(r.package) : NULL;
+                        s_nav_depth = 0;
+                        s_no_push = true;
                         ed_ui_launch(r.ui_id, app, r.arg);
+                        s_no_push = false;
                     }
                     return;
                 }

@@ -14,6 +14,7 @@ idf_component_register(
         "src/ed_screen_manager.c"
         "src/ed_screen_wireless.c"
         "src/ed_screen_settings.c"
+        "src/ed_screen_hardware.c"
         "src/ed_screen_unsupported.c"
     INCLUDE_DIRS
         "include"

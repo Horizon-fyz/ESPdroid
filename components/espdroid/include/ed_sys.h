@@ -14,6 +14,48 @@ typedef struct {
     int auth; /* 0 = open, non-zero = secured */
 } ed_wifi_ap_t;
 
+/* 板载硬件实时状态（主循环周期刷新，只读快照） */
+typedef struct {
+    bool battery_ok;
+    bool charging;
+    int battery_pct;
+    int battery_mv;
+    int battery_ma;
+    int battery_temp_x10;
+    int remaining_mah;
+    int health_pct;
+    bool imu_ok;
+    float accel[3];
+    float gyro[3];
+    bool mag_ok[2];
+    float mag[2][3];
+    int heading_deg;
+    bool audio_ok;
+    bool mic_ok;
+    int audio_busy; /* 0 idle, 1 recording, 2 playback */
+    int volume;
+    bool subboard_ok;
+    bool sub_left;
+    bool sub_right;
+    bool led_supported;
+    bool led_on;
+    bool board_v1_2;
+    char board_rev[12];
+} ed_hw_status_t;
+
+#define ED_SND_TAP 1
+#define ED_SND_OK 2
+#define ED_SND_ERR 3
+#define ED_SND_TEST 4
+#define ED_SND_RECORD_PLAY 5
+#define ED_SND_BOOT 6
+
+/* 按需启用的硬件模块掩码（避免开机默认初始化/轮询增加功耗） */
+#define ED_HW_BATTERY 1
+#define ED_HW_SENSORS 2
+#define ED_HW_SUBBOARD 4
+#define ED_HW_AUDIO 8
+
 typedef struct {
     char data_dir[64];
     char upload_dir[96];
@@ -39,6 +81,14 @@ typedef struct {
     /* on-device Wi-Fi setup: synchronous scan + async connect */
     int (*sta_scan)(ed_wifi_ap_t *out, int max);
     int (*sta_connect)(const char *ssid, const char *pass);
+    /* onboard peripherals: battery / IMU / mag / audio / motor */
+    const ed_hw_status_t *(*hw_status)(void);
+    int (*hw_activate)(int mask);
+    void (*hw_deactivate)(int mask);
+    void (*haptic)(int percent, int ms);
+    int (*sound_play)(int event);
+    int (*set_volume)(int pct);
+    void (*power_off)(void);
     int (*storage_info)(uint64_t *total, uint64_t *used);
     void (*restart)(void);
     /* Returns true when the web UI queued an install/import request.
