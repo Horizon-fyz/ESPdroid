@@ -34,6 +34,9 @@ extern const uint8_t _binary_font20_bin_start[], _binary_font20_bin_end[];
 extern const uint8_t _binary_font24_bin_start[], _binary_font24_bin_end[];
 extern const uint8_t _binary_ui_icons_bin_start[], _binary_ui_icons_bin_end[];
 extern const uint8_t _binary_app_icons_bin_start[], _binary_app_icons_bin_end[];
+extern const uint8_t _binary_local_book_txt_start[], _binary_local_book_txt_end[];
+
+static const char *const BUILTIN_BOOK_NAME = "崩铁：花会盛开，你会找到我 作者：云观海的上官星.txt";
 
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_panel_io;
@@ -399,6 +402,40 @@ static void boot_show(int pct, const char *status)
     panel_flush();
 }
 
+static void install_builtin_book(void)
+{
+    const size_t size = (size_t)(_binary_local_book_txt_end - _binary_local_book_txt_start);
+    if (size == 0) return;
+    char path[256];
+    ed_path_join(path, sizeof(path), ed_sys.books_dir, BUILTIN_BOOK_NAME);
+    struct stat st;
+    if (stat(path, &st) == 0 && (size_t)st.st_size == size) {
+        ESP_LOGI(TAG, "builtin book ready: %s (%u bytes)", BUILTIN_BOOK_NAME, (unsigned)size);
+        return;
+    }
+    boot_show(32, "正在写入内置小说…");
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        ESP_LOGE(TAG, "open builtin book failed: %s", path);
+        return;
+    }
+    const size_t chunk = 16 * 1024;
+    size_t written = 0;
+    while (written < size) {
+        size_t n = size - written < chunk ? size - written : chunk;
+        size_t w = fwrite(_binary_local_book_txt_start + written, 1, n, f);
+        if (w != n) break;
+        written += w;
+    }
+    fclose(f);
+    if (written != size) {
+        remove(path);
+        ESP_LOGE(TAG, "builtin book write failed: %u/%u bytes", (unsigned)written, (unsigned)size);
+        return;
+    }
+    ESP_LOGI(TAG, "builtin book installed: %s (%u bytes)", BUILTIN_BOOK_NAME, (unsigned)size);
+}
+
 static void init_clock_from_build(void)
 {
     time_t now = time(NULL);
@@ -559,6 +596,7 @@ void app_main(void)
         mkdir(ed_sys.upload_dir, 0755);
         mkdir(ed_sys.books_dir, 0755);
         ESP_LOGI(TAG, "local TXT book directory ready: %s", ed_sys.books_dir);
+        install_builtin_book();
     } else {
         ESP_LOGE(TAG, "storage unavailable, running in read-only mode");
     }

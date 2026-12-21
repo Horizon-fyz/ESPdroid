@@ -1,6 +1,6 @@
 # ESP-Droid 开发文档（ESP32-S31 / ESP-Mosaico）
 
-本项目为乐鑫 **ESP-Mosaico（ESP32-S31）** 开发的 Android 兼容迷你系统。界面与交互基于自绘 2D 渲染，核心功能是接入番茄免费小说书城，实现 Wi-Fi 在线搜索、在线书架、目录加载、章节阅读，并保留 APK 兼容层演示。阅读器按番茄免费小说体验实现：原色/护眼/夜间/羊皮纸四种主题、字号调节、亮度调节、章节末“下一章”、左右点击/滑动翻页动画、阅读菜单与阅读设置面板。书架不再内置四大名著等预置书籍；除在线收藏外，支持通过设备网页上传 **UTF-8 TXT 小说** 到 NAND，自动解析书名/作者/简介与章节，加入书架并离线阅读和保存进度。
+本项目为乐鑫 **ESP-Mosaico（ESP32-S31）** 开发的 Android 兼容迷你系统。界面与交互基于自绘 2D 渲染，核心功能是接入番茄免费小说书城，实现 Wi-Fi 在线搜索、在线书架、目录加载、章节阅读，并保留 APK 兼容层演示。阅读器按番茄免费小说体验实现：原色/护眼/夜间/羊皮纸四种主题、字号调节、亮度调节、章节末“下一章”、左右点击/滑动翻页动画、阅读菜单与阅读设置面板。书架不再内置四大名著等预置书籍；除在线收藏外，支持通过设备网页上传 **UTF-8 TXT 小说** 到 NAND，或通过 `main/assets/local_book.txt` 将单本小说**编译内置**（首次开机自动写入 `/nand/espdroid/books/`），自动解析书名/作者/简介与章节，加入书架并离线阅读和保存进度。当前内置小说为《崩铁：花会盛开，你会找到我 作者：云观海的上官星》。
 
 ---
 
@@ -73,7 +73,8 @@ components/espdroid/
   assets/             font16/20/24.bin、ui_icons.bin、app_icons.bin
   third_party/        stb_image.h
 main/
-  main.c              BSP 显示/触摸/按键/NAND/主循环、ed_sys 回调接线、ESP-Iris 启动
+  main.c              BSP 显示/触摸/按键/NAND/主循环、ed_sys 回调接线、ESP-Iris 启动、内置小说写入
+  assets/local_book.txt 编译进固件的内置 TXT 小说（EMBED_FILES，首次开机写入 NAND books 目录）
   ed_wifi.c/.h        AP 热点 + HTTP 服务 + STA 联网 + 扫描 + HTTP GET + 配置
   ed_hw.c/.h          板载硬件服务：电池计、音频/麦克风、振动马达、IMU、双磁力计、扩展槽、LED、关机
   web/index.html      手机网页：上传 APK / UTF-8 TXT 小说、配网、Cookie、快速搜索
@@ -233,6 +234,7 @@ Base：`http://www.luosu.top/api/fanqie/`（无需 Key）
 - 离开无线网络页会关闭 AP，但配置好的 STA 保持在线。
 
 ### 5.4.1 本地 TXT 小说（上传 → 离线阅读）
+- 内置书：`main/assets/local_book.txt` 通过 `main/CMakeLists.txt` 的 `EMBED_FILES` 编译进固件；`main/main.c` 的 `install_builtin_book()` 在 NAND 挂载后检查 `/nand/espdroid/books/崩铁：花会盛开，你会找到我 作者：云观海的上官星.txt`，不存在或大小不一致时写入（写入期间显示启动进度），否则跳过。更换内置书只需替换该资源文件并重新编译烧录。
 - 网页选择或拖入 UTF-8 编码的 `.txt`。文件名建议 `书名 作者：作者名.txt`，也可由文件头前两行（书名 / `作者：...`）补全；`简介：` 段落会提取为详情页简介。仅支持 UTF-8（可带 BOM），非 UTF-8 会在打开时提示。
 - 番茄阅读器进入书架、切回书架标签及停留书架时每 1.5s 调用 `ed_txt_scan()` 刷新本地书列表（最多 24 本）。书架混合显示在线收藏与本地 TXT，本地书带“本地 TXT/已读”标识，详情页提供“查看目录 / 开始/继续阅读”。
 - `ed_txt_open()` 将整本书读入 PSRAM（≤24MB），按行识别章节标题：`序章/楔子/番外/尾声/后记/终章/引子`，或 `第<数字/中文数字><章|回|节|卷>`；无匹配时作为“全文”一章。目录支持章节跳转，阅读时按章切片加载。
