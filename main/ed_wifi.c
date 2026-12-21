@@ -405,17 +405,27 @@ static esp_err_t time_post(httpd_req_t *req)
 static esp_err_t upload_post(httpd_req_t *req)
 {
     char name[96];
-    if (!query_name(req, name, sizeof(name)) || !valid_file_name(name) || !has_ext(name, ".apk")) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid apk name");
+    if (!query_name(req, name, sizeof(name)) || !valid_file_name(name)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid file name");
         return ESP_FAIL;
     }
-    if (req->content_len <= 0 || req->content_len > 150 * 1024 * 1024) {
+    bool is_apk = has_ext(name, ".apk");
+    bool is_txt = has_ext(name, ".txt");
+    if (!is_apk && !is_txt) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "only .apk or .txt supported");
+        return ESP_FAIL;
+    }
+    long max_len = is_txt ? (24L * 1024 * 1024) : (150L * 1024 * 1024);
+    if (req->content_len <= 0 || (long)req->content_len > max_len) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid size");
         return ESP_FAIL;
     }
+    const char *dirp = is_txt ? ed_sys.books_dir : ed_sys.upload_dir;
+    if (!dirp[0]) dirp = is_txt ? "/nand/espdroid/books" : "/nand/espdroid/upload";
+    mkdir(dirp, 0755);
     char tmp[192], final_path[192];
-    ed_path_join(tmp, sizeof(tmp), ed_sys.upload_dir, ".upload.tmp");
-    ed_path_join(final_path, sizeof(final_path), ed_sys.upload_dir, name);
+    ed_path_join(tmp, sizeof(tmp), dirp, is_txt ? ".book.tmp" : ".upload.tmp");
+    ed_path_join(final_path, sizeof(final_path), dirp, name);
     FILE *f = fopen(tmp, "wb");
     if (!f) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "open failed");
@@ -459,9 +469,9 @@ static esp_err_t upload_post(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "rename failed");
         return ESP_FAIL;
     }
-    ESP_LOGI(TAG, "upload done: %s", name);
+    ESP_LOGI(TAG, "upload done: %s (%s)", name, is_txt ? "txt" : "apk");
     sb_t sb = {0};
-    sb_addf(&sb, "{\"ok\":true,\"name\":");
+    sb_addf(&sb, "{\"ok\":true,\"type\":\"%s\",\"name\":", is_txt ? "txt" : "apk");
     sb_add_str(&sb, name);
     sb_addf(&sb, "}");
     return send_sb(req, &sb);

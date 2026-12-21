@@ -1,16 +1,26 @@
 /* 番茄免费小说 — 兼容执行器（com.dragon.read，番茄阅读引擎）
-   在线书城通过 ESP32-S31 Wi-Fi 搜索小说、加载目录并在线阅读，同时保留本地公版书籍。 */
+   在线书城通过 ESP32-S31 Wi-Fi 搜索小说、加载目录并在线阅读；书架仅保存在线收藏。 */
 #include "ed_ui.h"
 
 #include "ed_apps.h"
-#include "ed_books.h"
 #include "ed_online.h"
 #include "ed_sys.h"
+#include "ed_txtbook.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
+
+#ifndef ESP_PLATFORM
+#ifndef ED_NO_PSRAM
+#define ED_NO_PSRAM 1
+#endif
+#endif
 
 #define FQ_COLOR 0xE8502A
 #define FQ_COLOR_DARK 0xB83A1A
@@ -25,6 +35,8 @@
 
 #define FQ_HEADER_BOTTOM 84
 #define FQ_TABBAR_Y 386
+#define FQ_PAGE_MS 200
+#define FQ_SHEET_H 244
 
 enum { FQ_HOME = 0, FQ_DETAIL, FQ_READER, FQ_CATALOG, FQ_SEARCH };
 enum { TAB_SHELF = 0, TAB_STORE, TAB_MINE };
@@ -46,13 +58,19 @@ typedef struct {
     int page;
     int tab;
     bool online;
-    int book;
     char book_id[24];
+    char local_file[128];
+    uint32_t shelf_scan_ms;
     int chapter;
     int page_in_ch;
     bool menu_open;
     int font_px;
     int theme;
+    int light_theme;
+    int brightness;
+    bool sheet_open;
+    int sheet_p;
+    bool sheet_drag;
     bool layout_dirty;
     bool catalog_from_reader;
     int scroll;
@@ -65,9 +83,9 @@ typedef struct {
     fq_line_t *lines;
     int line_count, line_cap;
     int lines_per_page;
-    int layout_book, layout_chapter, layout_font;
+    int layout_chapter, layout_font;
     bool layout_online;
-    char layout_id[24];
+    char layout_id[128];
     const char *cur_text;
     int cur_text_len;
     const char *cur_title;
@@ -92,6 +110,9 @@ typedef struct {
     int menu_p;        /* 0..100 menu reveal */
     int page_slide;    /* -1, 0, +1 */
     uint32_t page_ms;
+    uint16_t *page_snap;
+    uint16_t *last_fb;
+    int next_x, next_y, next_w, next_h;
 } fq_state_t;
 
 static fq_state_t s;
@@ -116,156 +137,168 @@ static const ed_font_t *f24(void) { return ed_font_get(24); }
 
 /* ---------------- theme ---------------- */
 
+static const char *const THEME_NAMES[4] = {"原色", "护眼", "夜间", "羊皮纸"};
+
+static uint32_t theme_swatch(int i)
+{
+    switch (i) {
+    case 1: return 0xE3ECDD;
+    case 2: return 0x121315;
+    case 3: return 0xEFE1CB;
+    default: return 0xF8F3E7;
+    }
+}
+
 static void theme_colors(ed_color_t *bg, ed_color_t *fg, ed_color_t *muted)
 {
+    switch (s.theme) {
+    case 2:
+        *bg = ed_rgb(0x121315);
+        *fg = ed_rgb(0xBFBEB9);
+        *muted = ed_rgb(0x73726D);
+        break;
+    case 1:
+        *bg = ed_rgb(0xE3ECDD);
+        *fg = ed_rgb(0x2B3A2A);
+        *muted = ed_rgb(0x71806B);
+        break;
+    case 3:
+        *bg = ed_rgb(0xEFE1CB);
+        *fg = ed_rgb(0x3B3021);
+        *muted = ed_rgb(0x8B7A62);
+        break;
+    default:
+        *bg = ed_rgb(0xF8F3E7);
+        *fg = ed_rgb(0x27231E);
+        *muted = ed_rgb(0x8E877C);
+        break;
+    }
+}
+
+static void theme_sheet_colors(ed_color_t *card, ed_color_t *text, ed_color_t *muted, ed_color_t *line)
+{
     if (s.theme == 2) {
-        *bg = ed_rgb(0x121214);
-        *fg = ed_rgb(0xC8C7C4);
-        *muted = ed_rgb(0x74726D);
-    } else if (s.theme == 1) {
-        *bg = ed_rgb(0xF4EAD8);
-        *fg = ed_rgb(0x3A2F24);
-        *muted = ed_rgb(0x8B7B67);
+        *card = ed_rgb(0x1E1F22);
+        *text = ed_rgb(0xE6E5E0);
+        *muted = ed_rgb(0x8E8D88);
+        *line = ed_rgb(0x2C2D31);
     } else {
-        *bg = ed_rgb(0xFBFAF8);
-        *fg = ed_rgb(0x1E1D1B);
-        *muted = ed_rgb(0x8A857E);
+        *card = ed_rgb(0xFFFFFF);
+        *text = ed_rgb(0x27231E);
+        *muted = ed_rgb(0x8E877C);
+        *line = ed_rgb(0xECE7DD);
     }
 }
 
 /* ---------------- progress helpers ---------------- */
-
-static int local_saved_chapter(int book)
-{
-    char k[32];
-    snprintf(k, sizeof(k), "fq_ch_%d", book);
-    int ch = ed_prefs_get_int(k, 0);
-    const ed_book_t *b = ed_books_get(book);
-    if (b && ch >= b->chapter_count) ch = 0;
-    if (ch < 0) ch = 0;
-    return ch;
-}
-
-static int local_saved_page(int book)
-{
-    char k[32];
-    snprintf(k, sizeof(k), "fq_page_%d", book);
-    int p = ed_prefs_get_int(k, 0);
-    return p < 0 ? 0 : p;
-}
-
-static bool local_has_progress(int book)
-{
-    const char *ref = ed_prefs_get("fq_last_id", "");
-    if (ref[0] == 'o' && ref[1] == ':') return false;
-    if (ref[0] == 'l' && ref[1] == ':') {
-        char lb[24];
-        snprintf(lb, sizeof(lb), "l:%d", book);
-        return strcmp(ref, lb) == 0;
-    }
-    return ed_prefs_get_int("fq_last_book", -1) == book;
-}
 
 static bool online_has_progress(const ed_online_book_t *b)
 {
     return b && b->last_chapter >= 0;
 }
 
+static uint32_t local_hash(const char *fn)
+{
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)(fn ? fn : ""); *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static bool local_has_progress(const char *fn)
+{
+    if (!fn || !fn[0]) return false;
+    char k[32];
+    snprintf(k, sizeof(k), "lt_ch_%08x", (unsigned)local_hash(fn));
+    return ed_prefs_get_int(k, -1) >= 0;
+}
+
+static int local_saved_chapter(const char *fn)
+{
+    char k[32];
+    snprintf(k, sizeof(k), "lt_ch_%08x", (unsigned)local_hash(fn));
+    int ch = ed_prefs_get_int(k, 0);
+    return ch < 0 ? 0 : ch;
+}
+
+static int local_saved_page(const char *fn)
+{
+    char k[32];
+    snprintf(k, sizeof(k), "lt_pg_%08x", (unsigned)local_hash(fn));
+    int pg = ed_prefs_get_int(k, 0);
+    return pg < 0 ? 0 : pg;
+}
+
 static void save_progress(void)
 {
     if (s.online) {
+        if (!s.book_id[0]) return;
         ed_online_shelf_set_progress(s.book_id, s.chapter, s.page_in_ch < 0 ? 0 : s.page_in_ch);
         char ref[40];
         snprintf(ref, sizeof(ref), "o:%s", s.book_id);
         ed_prefs_set("fq_last_id", ref);
-    } else {
+    } else if (s.local_file[0]) {
+        uint32_t h = local_hash(s.local_file);
         char k[32];
-        snprintf(k, sizeof(k), "fq_ch_%d", s.book);
+        snprintf(k, sizeof(k), "lt_ch_%08x", (unsigned)h);
         ed_prefs_set_int(k, s.chapter);
-        snprintf(k, sizeof(k), "fq_page_%d", s.book);
+        snprintf(k, sizeof(k), "lt_pg_%08x", (unsigned)h);
         ed_prefs_set_int(k, s.page_in_ch < 0 ? 0 : s.page_in_ch);
-        ed_prefs_set_int("fq_last_book", s.book);
-        char ref[24];
-        snprintf(ref, sizeof(ref), "l:%d", s.book);
-        ed_prefs_set("fq_last_id", ref);
     }
 }
 
-/* Resolve the "continue reading" reference. Returns 1 online, 0 local, -1 none. */
-static int last_ref(char *id_out, int *local_idx, int *ch_out, int *pg_out)
+/* Resolve the "continue reading" reference. Returns true when an online book matches. */
+static bool last_ref(char *id_out, int *ch_out, int *pg_out)
 {
     const char *ref = ed_prefs_get("fq_last_id", "");
-    if (ref[0] == 'o' && ref[1] == ':') {
-        snprintf(id_out, 24, "%s", ref + 2);
-        int idx = ed_online_shelf_find(id_out);
-        if (idx < 0) return -1;
-        const ed_online_book_t *b = ed_online_shelf_get(idx);
-        *ch_out = (b && b->last_chapter >= 0) ? b->last_chapter : 0;
-        *pg_out = b ? b->last_page : 0;
-        return 1;
-    }
-    if (ref[0] == 'l' && ref[1] == ':') {
-        int idx = atoi(ref + 2);
-        if (idx < 0 || idx >= ed_books_count()) return -1;
-        *local_idx = idx;
-        *ch_out = local_saved_chapter(idx);
-        *pg_out = local_saved_page(idx);
-        return 0;
-    }
-    int lbk = ed_prefs_get_int("fq_last_book", -1);
-    if (lbk >= 0 && lbk < ed_books_count()) {
-        *local_idx = lbk;
-        *ch_out = local_saved_chapter(lbk);
-        *pg_out = local_saved_page(lbk);
-        return 0;
-    }
-    return -1;
+    if (ref[0] != 'o' || ref[1] != ':') return false;
+    snprintf(id_out, 24, "%s", ref + 2);
+    int idx = ed_online_shelf_find(id_out);
+    if (idx < 0) return false;
+    const ed_online_book_t *b = ed_online_shelf_get(idx);
+    *ch_out = (b && b->last_chapter >= 0) ? b->last_chapter : 0;
+    *pg_out = b ? b->last_page : 0;
+    return true;
 }
 
 /* ---------------- current book helpers ---------------- */
 
 static int cur_total_chapters(void)
 {
-    if (s.online) {
-        const ed_online_book_t *b = ed_online_cur();
-        if (!b) return 0;
-        int t = b->chapter_total;
-        if (t <= 0) t = ed_online_cat_count();
-        return t;
-    }
-    const ed_book_t *bk = ed_books_get(s.book);
-    return bk ? bk->chapter_count : 0;
+    if (!s.online) return ed_txt_chapter_count();
+    const ed_online_book_t *b = ed_online_cur();
+    if (!b) return 0;
+    int t = b->chapter_total;
+    if (t <= 0) t = ed_online_cat_count();
+    return t;
 }
 
 static const char *cur_title_text(void)
 {
-    if (s.online) {
-        const ed_online_book_t *b = ed_online_cur();
-        return b ? b->title : "";
-    }
-    const ed_book_t *bk = ed_books_get(s.book);
-    return bk ? bk->title : "";
+    if (!s.online) return ed_txt_selected() ? ed_txt_book_title() : "";
+    const ed_online_book_t *b = ed_online_cur();
+    return b ? b->title : "";
 }
 
 static void cur_chapter_label(int ch, char *out, int outsz)
 {
-    if (s.online) {
-        const ed_online_chapter_t *c = ed_online_cat_get(ch);
-        if (c && c->title[0]) {
-            snprintf(out, outsz, "%s", c->title);
+    if (!s.online) {
+        const char *t = ed_txt_chapter_title(ch);
+        if (t && t[0]) {
+            snprintf(out, outsz, "%s", t);
             return;
         }
         snprintf(out, outsz, "第 %d 章", ch + 1);
         return;
     }
-    const char *ct = NULL;
-    int ctl = 0;
-    if (ed_books_chapter(s.book, ch, &ct, &ctl, NULL, NULL) && ct && ctl > 0) {
-        int n = ctl < 110 ? ctl : 110;
-        snprintf(out, outsz, "%.*s", n, ct);
+    const ed_online_chapter_t *c = ed_online_cat_get(ch);
+    if (c && c->title[0]) {
+        snprintf(out, outsz, "%s", c->title);
         return;
     }
-    snprintf(out, outsz, "第 %d 回", ch + 1);
+    snprintf(out, outsz, "第 %d 章", ch + 1);
 }
 
 /* ---------------- layout ---------------- */
@@ -310,18 +343,22 @@ static void layout_build(void)
     s.cur_title_len = 0;
     if (s.online) {
         s.cur_title = ed_online_text_title();
-        s.cur_title_len = (int)strlen(s.cur_title);
         s.cur_text = ed_online_text();
-        s.cur_text_len = (int)strlen(s.cur_text);
     } else {
-        ed_books_chapter(s.book, s.chapter, &s.cur_title, &s.cur_title_len, &s.cur_text, &s.cur_text_len);
+        ed_txt_load_chapter(s.chapter);
+        s.cur_title = ed_txt_chapter_title(s.chapter);
+        s.cur_text = ed_txt_text();
     }
+    if (!s.cur_title) s.cur_title = "";
+    s.cur_title_len = (int)strlen(s.cur_title);
+    if (!s.cur_text) s.cur_text = "";
+    s.cur_text_len = (int)strlen(s.cur_text);
     s.line_count = 0;
-    int margin = 22;
+    int margin = 24;
     int max_w = ED_SCREEN_W - margin * 2;
-    int line_h = (font ? font->line_height : 28) + 6;
-    s.reader_top = ED_CONTENT_Y + 34;
-    s.reader_bottom = ED_CONTENT_BOTTOM - 28;
+    int line_h = (font ? font->line_height : 28) + (s.font_px >= 24 ? 10 : 8);
+    s.reader_top = ED_CONTENT_Y + 44;
+    s.reader_bottom = ED_CONTENT_BOTTOM - 42;
     s.lines_per_page = (s.reader_bottom - s.reader_top) / line_h;
     if (s.lines_per_page < 1) s.lines_per_page = 1;
     if (!s.cur_text || s.cur_text_len <= 0) {
@@ -384,11 +421,10 @@ static void layout_build(void)
     if (s.page_in_ch < 0) s.page_in_ch = total - 1;
     if (s.page_in_ch >= total) s.page_in_ch = total - 1;
     if (s.page_in_ch < 0) s.page_in_ch = 0;
-    s.layout_book = s.book;
     s.layout_chapter = s.chapter;
     s.layout_font = s.font_px;
     s.layout_online = s.online;
-    snprintf(s.layout_id, sizeof(s.layout_id), "%s", s.book_id);
+    snprintf(s.layout_id, sizeof(s.layout_id), "%s", s.online ? s.book_id : s.local_file);
     s.layout_dirty = false;
 }
 
@@ -401,8 +437,8 @@ static int total_pages(void)
 
 static void ensure_layout(void)
 {
-    bool id_changed = s.online ? strcmp(s.layout_id, s.book_id) != 0 : false;
-    if (s.layout_dirty || s.layout_online != s.online || id_changed || s.layout_book != s.book ||
+    bool id_changed = strcmp(s.layout_id, s.online ? s.book_id : s.local_file) != 0;
+    if (s.layout_dirty || s.layout_online != s.online || id_changed ||
         s.layout_chapter != s.chapter || s.layout_font != s.font_px) {
         layout_build();
     }
@@ -439,9 +475,12 @@ static void open_online_reader(const char *id, int chapter, int page)
     s.page = FQ_READER;
     s.menu_open = false;
     s.menu_p = 0;
+    s.sheet_open = false;
+    s.sheet_p = 0;
+    s.next_w = 0;
     s.layout_dirty = true;
     s.page_slide = 0;
-    s.page_ms = 150;
+    s.page_ms = FQ_PAGE_MS;
     save_progress();
     online_begin_chapter_load();
     if (!s.in_reader_timing) {
@@ -472,6 +511,71 @@ static void open_online_detail(const char *id)
         ed_ui_request_net(ED_NET_OPEN_BOOK, s.book_id, 0);
     }
     clamp_scroll();
+    ed_ui_invalidate();
+}
+
+static void open_local_detail(const char *filename)
+{
+    if (!filename || !filename[0]) return;
+    if (ed_txt_count() == 0) ed_txt_scan();
+    if (!ed_txt_open(filename)) {
+        ed_ui_toast("%s", ed_txt_last_error());
+        return;
+    }
+    s.online = false;
+    snprintf(s.local_file, sizeof(s.local_file), "%s", filename);
+    s.book_id[0] = 0;
+    s.page = FQ_DETAIL;
+    s.scroll = 0;
+    s.menu_open = false;
+    s.menu_p = 0;
+    s.sheet_open = false;
+    s.sheet_p = 0;
+    s.page_slide = 0;
+    s.page_ms = FQ_PAGE_MS;
+    s.layout_dirty = true;
+    s.cat_loading = false;
+    stop_inertia();
+    clamp_scroll();
+    ed_ui_invalidate();
+}
+
+static void open_local_reader(const char *filename, int chapter, int page)
+{
+    if (!filename || !filename[0]) return;
+    if (!ed_txt_selected() || strcmp(ed_txt_filename(), filename) != 0) {
+        if (ed_txt_count() == 0) ed_txt_scan();
+        if (!ed_txt_open(filename)) {
+            ed_ui_toast("%s", ed_txt_last_error());
+            return;
+        }
+    }
+    s.online = false;
+    snprintf(s.local_file, sizeof(s.local_file), "%s", filename);
+    s.book_id[0] = 0;
+    int total = ed_txt_chapter_count();
+    if (chapter < 0) chapter = 0;
+    if (total > 0 && chapter >= total) chapter = total - 1;
+    s.chapter = chapter;
+    s.page_in_ch = page < 0 ? 0 : page;
+    s.page = FQ_READER;
+    s.menu_open = false;
+    s.menu_p = 0;
+    s.sheet_open = false;
+    s.sheet_p = 0;
+    s.next_w = 0;
+    s.layout_dirty = true;
+    s.page_slide = 0;
+    s.page_ms = FQ_PAGE_MS;
+    s.reader_loading = false;
+    s.reader_error[0] = 0;
+    if (!ed_txt_load_chapter(s.chapter)) snprintf(s.reader_error, sizeof(s.reader_error), "章节读取失败");
+    else save_progress();
+    ensure_layout();
+    if (!s.in_reader_timing) {
+        s.in_reader_timing = true;
+        s.reader_start = time(NULL);
+    }
     ed_ui_invalidate();
 }
 
@@ -584,6 +688,8 @@ void ed_fanqie_net_done(int kind, int ok)
                 s.layout_dirty = true;
             } else {
                 snprintf(s.reader_error, sizeof(s.reader_error), "%s", ed_online_last_error());
+                s.page_slide = 0;
+                s.page_ms = FQ_PAGE_MS;
             }
             ed_ui_invalidate();
         }
@@ -592,104 +698,165 @@ void ed_fanqie_net_done(int kind, int ok)
 
 /* ---------------- reader navigation ---------------- */
 
-static void open_reader_at(int book, int chapter, int page)
+static uint16_t *fq_snap_buffer(void)
 {
-    s.online = false;
-    s.book = book;
-    s.chapter = chapter;
-    s.page_in_ch = page;
-    s.page = FQ_READER;
-    s.menu_open = false;
-    s.menu_p = 0;
-    s.layout_dirty = true;
-    s.page_slide = 0;
-    s.page_ms = 150;
-    s.reader_loading = false;
-    s.reader_error[0] = 0;
-    ensure_layout();
-    save_progress();
-    if (!s.in_reader_timing) {
-        s.in_reader_timing = true;
-        s.reader_start = time(NULL);
+    if (!s.page_snap) {
+#ifdef ESP_PLATFORM
+        s.page_snap = (uint16_t *)heap_caps_malloc(ED_SCREEN_W * ED_SCREEN_H * sizeof(uint16_t),
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+        s.page_snap = (uint16_t *)malloc(ED_SCREEN_W * ED_SCREEN_H * sizeof(uint16_t));
+#endif
     }
-    ed_ui_invalidate();
+    return s.page_snap;
 }
 
-static void open_reader_saved(int book)
+static void fq_snap_page(void)
 {
-    open_reader_at(book, local_saved_chapter(book), local_saved_page(book));
+    uint16_t *buf = fq_snap_buffer();
+    if (buf && s.last_fb) {
+        memcpy(buf, s.last_fb, ED_SCREEN_W * ED_SCREEN_H * sizeof(uint16_t));
+    }
 }
 
-static void reader_goto_chapter(int ch, int page)
+static void reader_goto_chapter(int ch, int page, int slide_dir)
 {
+    if (slide_dir != 0) fq_snap_page();
     s.chapter = ch;
     s.page_in_ch = page;
     s.layout_dirty = true;
     s.menu_open = false;
-    s.page_slide = 0;
-    s.page_ms = 150;
+    s.sheet_open = false;
+    if (slide_dir != 0) slide_page(slide_dir);
+    else {
+        s.page_slide = 0;
+        s.page_ms = FQ_PAGE_MS;
+    }
     stop_inertia();
+    save_progress();
     if (s.online) {
-        save_progress();
         online_begin_chapter_load();
     } else {
-        ensure_layout();
-        save_progress();
+        s.reader_loading = false;
+        s.reader_error[0] = 0;
+        if (!ed_txt_load_chapter(s.chapter)) {
+            snprintf(s.reader_error, sizeof(s.reader_error), "章节读取失败");
+            s.page_slide = 0;
+            s.page_ms = FQ_PAGE_MS;
+        } else {
+            ensure_layout();
+        }
     }
     ed_ui_invalidate();
 }
 
 static void reader_next_page(void)
 {
-    if (s.online && (s.reader_loading || s.reader_error[0])) return;
+    if (s.reader_loading || s.reader_error[0]) return;
     ensure_layout();
     int total = total_pages();
     if (s.page_in_ch + 1 < total) {
+        fq_snap_page();
         s.page_in_ch++;
         slide_page(1);
         save_progress();
         ed_ui_invalidate();
     } else if (s.chapter + 1 < cur_total_chapters()) {
-        reader_goto_chapter(s.chapter + 1, 0);
+        reader_goto_chapter(s.chapter + 1, 0, 1);
     } else {
-        ed_ui_toast(s.online ? "已经是最后一章了" : "已经是最后一回了");
+        ed_ui_toast("已经是最后一章了");
     }
 }
 
 static void reader_prev_page(void)
 {
-    if (s.online && (s.reader_loading || s.reader_error[0])) return;
+    if (s.reader_loading || s.reader_error[0]) return;
     ensure_layout();
     if (s.page_in_ch > 0) {
+        fq_snap_page();
         s.page_in_ch--;
         slide_page(-1);
         save_progress();
         ed_ui_invalidate();
     } else if (s.chapter > 0) {
-        reader_goto_chapter(s.chapter - 1, s.online ? 0 : -1);
+        reader_goto_chapter(s.chapter - 1, -1, -1);
     } else {
-        ed_ui_toast(s.online ? "已经是第一章了" : "已经是第一回了");
+        ed_ui_toast("已经是第一章了");
     }
 }
 
 static void reader_next_chapter(void)
 {
-    if (s.online && s.reader_loading) return;
+    if (s.reader_loading) return;
     if (s.chapter + 1 >= cur_total_chapters()) {
-        ed_ui_toast(s.online ? "已经是最后一章了" : "已经是最后一回了");
+        ed_ui_toast("已经是最后一章了");
         return;
     }
-    reader_goto_chapter(s.chapter + 1, 0);
+    reader_goto_chapter(s.chapter + 1, 0, 1);
 }
 
 static void reader_prev_chapter(void)
 {
-    if (s.online && s.reader_loading) return;
+    if (s.reader_loading) return;
     if (s.chapter <= 0) {
-        ed_ui_toast(s.online ? "已经是第一章了" : "已经是第一回了");
+        ed_ui_toast("已经是第一章了");
         return;
     }
-    reader_goto_chapter(s.chapter - 1, 0);
+    reader_goto_chapter(s.chapter - 1, 0, -1);
+}
+
+static void change_font_size(int idx)
+{
+    static const int sizes[3] = {16, 20, 24};
+    if (idx < 0) idx = 0;
+    if (idx > 2) idx = 2;
+    if (s.font_px == sizes[idx]) return;
+    ensure_layout();
+    int ratio_num = s.page_in_ch * s.lines_per_page;
+    int ratio_den = s.line_count > 0 ? s.line_count : 1;
+    s.font_px = sizes[idx];
+    ed_prefs_set_int("fq_font", s.font_px);
+    s.layout_dirty = true;
+    layout_build();
+    int new_first = (int)((long long)ratio_num * s.line_count / ratio_den);
+    s.page_in_ch = new_first / (s.lines_per_page > 0 ? s.lines_per_page : 1);
+    int total = total_pages();
+    if (s.page_in_ch >= total) s.page_in_ch = total - 1;
+    if (s.page_in_ch < 0) s.page_in_ch = 0;
+    save_progress();
+    ed_ui_invalidate();
+}
+
+static void toggle_night_theme(void)
+{
+    if (s.theme == 2) {
+        s.theme = (s.light_theme >= 0 && s.light_theme != 2) ? s.light_theme : 0;
+    } else {
+        s.light_theme = s.theme;
+        s.theme = 2;
+    }
+    ed_prefs_set_int("fq_theme", s.theme);
+    ed_prefs_set_int("fq_light_theme", s.light_theme);
+    ed_ui_invalidate();
+}
+
+static void set_reader_theme(int theme)
+{
+    if (theme < 0) theme = 0;
+    if (theme > 3) theme = 3;
+    s.theme = theme;
+    if (theme != 2) s.light_theme = theme;
+    ed_prefs_set_int("fq_theme", s.theme);
+    ed_prefs_set_int("fq_light_theme", s.light_theme);
+    ed_ui_invalidate();
+}
+
+static void set_reader_brightness(int pct)
+{
+    if (pct < 5) pct = 5;
+    if (pct > 100) pct = 100;
+    s.brightness = pct;
+    if (ed_sys.set_brightness) ed_sys.set_brightness(pct);
 }
 
 /* ---------------- generic drawing helpers ---------------- */
@@ -797,7 +964,7 @@ static int chip_flow_hit(int x, int y_rel, int x0, int y0, int maxw, const char 
 
 static int shelf_total(void)
 {
-    return ed_online_shelf_count() + ed_books_count();
+    return ed_online_shelf_count() + ed_txt_count();
 }
 
 static int shelf_rows(int count)
@@ -816,103 +983,75 @@ static void draw_shelf(ed_canvas_t *cv)
 {
     const ed_font_t *t16 = f16(), *t20 = f20();
     char last_id[24] = {0};
-    int last_local = -1, last_ch = 0, last_pg = 0;
-    int last_kind = last_ref(last_id, &last_local, &last_ch, &last_pg);
-    /* continue card */
-    int card_y = FQ_HEADER_BOTTOM + 6 - s.scroll;
-    if (last_kind == 1) {
-        const ed_online_book_t *b = NULL;
+    int last_ch = 0, last_pg = 0;
+    bool has_last = last_ref(last_id, &last_ch, &last_pg);
+    const ed_online_book_t *b = NULL;
+    if (has_last) {
         int idx = ed_online_shelf_find(last_id);
         if (idx >= 0) b = ed_online_shelf_get(idx);
-        if (b) {
-            uint32_t ctop = FQ_COLOR, cbot = FQ_COLOR_DARK;
-            ed_online_colors(b->id, &ctop, &cbot);
-            ed_fill_round_rect(cv, 16, card_y, 448, 84, 14, ed_rgb(FQ_CARD));
-            ed_stroke_round_rect(cv, 16, card_y, 448, 84, 14, 1, ed_rgb(FQ_LINE), 255);
-            ed_draw_cover(cv, 28, card_y + 10, 48, 64, 8, ctop, cbot, b->title, NULL, false);
-            ed_text_draw(cv, 90, card_y + 8, t16, ed_rgb(FQ_COLOR), "继续阅读");
-            ed_text_draw_ellipsis(cv, 90, card_y + 26, t20, ed_rgb(FQ_TEXT), b->title, 200);
-            int cur_ch = b->last_chapter >= 0 ? b->last_chapter : 0;
-            char sub[96];
-            snprintf(sub, sizeof(sub), "第 %d 章 · 第 %d 页", cur_ch + 1, b->last_page + 1);
-            ed_text_draw_ellipsis(cv, 250, card_y + 28, t16, ed_rgb(FQ_MUTED), sub, 190);
-            int total_c = b->chapter_total > 0 ? b->chapter_total : 1;
-            int pct = (cur_ch + 1) * 100 / total_c;
-            if (pct > 100) pct = 100;
-            ed_fill_round_rect(cv, 90, card_y + 62, 240, 4, 2, ed_rgb(FQ_TRACK));
-            ed_fill_round_rect(cv, 90, card_y + 62, 240 * pct / 100 + 2, 4, 2, ed_rgb(FQ_COLOR));
-            char pt[24];
-            snprintf(pt, sizeof(pt), "%d%%", pct);
-            ed_text_draw(cv, 340, card_y + 52, t16, ed_rgb(FQ_MUTED), pt);
-            ed_icon_draw(cv, "arrow_right", 414, card_y + 30, 24, ed_rgb(0xB0AAA0), 255);
-            goto shelf_section;
-        }
     }
-    if (last_kind == 0 && last_local >= 0) {
-        const ed_book_t *bk = ed_books_get(last_local);
-        if (bk) {
-            int ch = last_ch;
-            ed_fill_round_rect(cv, 16, card_y, 448, 84, 14, ed_rgb(FQ_CARD));
-            ed_stroke_round_rect(cv, 16, card_y, 448, 84, 14, 1, ed_rgb(FQ_LINE), 255);
-            ed_draw_cover(cv, 28, card_y + 10, 48, 64, 8, bk->color_top, bk->color_bottom, bk->title, NULL, false);
-            ed_text_draw(cv, 90, card_y + 8, t16, ed_rgb(FQ_COLOR), "继续阅读");
-            ed_text_draw_ellipsis(cv, 90, card_y + 26, t20, ed_rgb(FQ_TEXT), bk->title, 200);
-            const char *ct = NULL;
-            int ctl = 0;
-            char sub[128] = "";
-            if (ed_books_chapter(last_local, ch, &ct, &ctl, NULL, NULL) && ct && ctl > 0) {
-                int n = ctl < 40 ? ctl : 40;
-                snprintf(sub, sizeof(sub), "第 %d 回  %.*s", ch + 1, n, ct);
-            }
-            ed_text_draw_ellipsis(cv, 250, card_y + 28, t16, ed_rgb(FQ_MUTED), sub, 190);
-            int total = bk->chapter_count > 0 ? bk->chapter_count : 1;
-            int pct = (ch + 1) * 100 / total;
-            if (pct > 100) pct = 100;
-            ed_fill_round_rect(cv, 90, card_y + 62, 240, 4, 2, ed_rgb(FQ_TRACK));
-            ed_fill_round_rect(cv, 90, card_y + 62, 240 * pct / 100 + 2, 4, 2, ed_rgb(FQ_COLOR));
-            char pt[24];
-            snprintf(pt, sizeof(pt), "%d%%", pct);
-            ed_text_draw(cv, 340, card_y + 52, t16, ed_rgb(FQ_MUTED), pt);
-            ed_icon_draw(cv, "arrow_right", 414, card_y + 30, 24, ed_rgb(0xB0AAA0), 255);
-            goto shelf_section;
-        }
-    }
+    int card_y = FQ_HEADER_BOTTOM + 6 - s.scroll;
     ed_fill_round_rect(cv, 16, card_y, 448, 84, 14, ed_rgb(FQ_CARD));
     ed_stroke_round_rect(cv, 16, card_y, 448, 84, 14, 1, ed_rgb(FQ_LINE), 255);
-    ed_text_draw(cv, 36, card_y + 16, t20, ed_rgb(FQ_TEXT), "还没有在线收藏");
-    ed_text_draw(cv, 36, card_y + 46, t16, ed_rgb(FQ_MUTED), "去书城搜索一本想读的小说");
-    ed_text_draw_right(cv, 428, card_y + 30, t16, ed_rgb(FQ_COLOR), "去书城");
-    ed_icon_draw(cv, "arrow_right", 436, card_y + 26, 24, ed_rgb(FQ_COLOR), 255);
+    if (b) {
+        uint32_t ctop = FQ_COLOR, cbot = FQ_COLOR_DARK;
+        ed_online_colors(b->id, &ctop, &cbot);
+        ed_draw_cover(cv, 28, card_y + 10, 48, 64, 8, ctop, cbot, b->title, NULL, false);
+        ed_text_draw(cv, 90, card_y + 8, t16, ed_rgb(FQ_COLOR), "继续阅读");
+        ed_text_draw_ellipsis(cv, 90, card_y + 26, t20, ed_rgb(FQ_TEXT), b->title, 200);
+        int cur_ch = b->last_chapter >= 0 ? b->last_chapter : 0;
+        char sub[96];
+        snprintf(sub, sizeof(sub), "第 %d 章 · 第 %d 页", cur_ch + 1, b->last_page + 1);
+        ed_text_draw_ellipsis(cv, 250, card_y + 28, t16, ed_rgb(FQ_MUTED), sub, 190);
+        int total_c = b->chapter_total > 0 ? b->chapter_total : 1;
+        int pct = (cur_ch + 1) * 100 / total_c;
+        if (pct > 100) pct = 100;
+        ed_fill_round_rect(cv, 90, card_y + 62, 240, 4, 2, ed_rgb(FQ_TRACK));
+        ed_fill_round_rect(cv, 90, card_y + 62, 240 * pct / 100 + 2, 4, 2, ed_rgb(FQ_COLOR));
+        char pt[24];
+        snprintf(pt, sizeof(pt), "%d%%", pct);
+        ed_text_draw(cv, 340, card_y + 52, t16, ed_rgb(FQ_MUTED), pt);
+        ed_icon_draw(cv, "arrow_right", 414, card_y + 30, 24, ed_rgb(0xB0AAA0), 255);
+    } else if (ed_txt_count() > 0) {
+        ed_text_draw(cv, 36, card_y + 16, t20, ed_rgb(FQ_TEXT), "本地小说已就绪");
+        char sub[96];
+        snprintf(sub, sizeof(sub), "手机网页上传了 %d 本 TXT，点击下方封面离线阅读", ed_txt_count());
+        ed_text_draw_ellipsis(cv, 36, card_y + 46, t16, ed_rgb(FQ_MUTED), sub, 410);
+    } else {
+        ed_text_draw(cv, 36, card_y + 16, t20, ed_rgb(FQ_TEXT), "书架还是空的");
+        ed_text_draw(cv, 36, card_y + 46, t16, ed_rgb(FQ_MUTED), "去书城搜索一本想读的小说，或网页上传 TXT");
+        ed_text_draw_right(cv, 428, card_y + 30, t16, ed_rgb(FQ_COLOR), "去书城");
+        ed_icon_draw(cv, "arrow_right", 436, card_y + 26, 24, ed_rgb(FQ_COLOR), 255);
+    }
 
-shelf_section:;
     int sec_y = FQ_HEADER_BOTTOM + 104 - s.scroll;
     ed_text_draw(cv, 20, sec_y, t20, ed_rgb(FQ_TEXT), "我的书架");
     char cnt[32];
     snprintf(cnt, sizeof(cnt), "共 %d 本", shelf_total());
     ed_text_draw_right(cv, 460, sec_y + 3, t16, ed_rgb(FQ_MUTED), cnt);
-    int oc = ed_online_shelf_count();
     int total = shelf_total();
     int base_y = FQ_HEADER_BOTTOM + 136 - s.scroll;
     if (total == 0) {
         ed_text_draw_center(cv, 240, base_y + 80, t16, ed_rgb(FQ_MUTED), "书架空空的，去书城搜索一本小说吧");
         return;
     }
+    int online_n = ed_online_shelf_count();
     for (int i = 0; i < total; i++) {
         int col = i % 3, row = i / 3;
         int x = 60 + col * 128;
         int y = base_y + row * 186;
         if (y > ED_SCREEN_H || y + 186 < FQ_HEADER_BOTTOM) continue;
         ed_fill_round_rect_a(cv, x + 2, y + 4, 104, 140, 10, ed_rgb(0x000000), 18);
-        if (i < oc) {
-            const ed_online_book_t *b = ed_online_shelf_get(i);
-            if (!b) continue;
+        if (i < online_n) {
+            const ed_online_book_t *bk = ed_online_shelf_get(i);
+            if (!bk) continue;
             uint32_t ctop = FQ_COLOR, cbot = FQ_COLOR_DARK;
-            ed_online_colors(b->id, &ctop, &cbot);
-            ed_draw_cover(cv, x, y, 104, 140, 10, ctop, cbot, b->title, b->author, true);
-            ed_text_draw_ellipsis(cv, x + 4, y + 145, t16, ed_rgb(FQ_TEXT), b->title, 96);
+            ed_online_colors(bk->id, &ctop, &cbot);
+            ed_draw_cover(cv, x, y, 104, 140, 10, ctop, cbot, bk->title, bk->author, true);
+            ed_text_draw_ellipsis(cv, x + 4, y + 145, t16, ed_rgb(FQ_TEXT), bk->title, 96);
             char pg[32];
-            if (online_has_progress(b)) {
-                int pct = (b->last_chapter + 1) * 100 / (b->chapter_total > 0 ? b->chapter_total : 1);
+            if (online_has_progress(bk)) {
+                int pct = (bk->last_chapter + 1) * 100 / (bk->chapter_total > 0 ? bk->chapter_total : 1);
                 if (pct > 100) pct = 100;
                 snprintf(pg, sizeof(pg), "已读 %d%%", pct);
                 int mw = ed_text_width(t16, pg);
@@ -921,22 +1060,15 @@ shelf_section:;
                 ed_text_draw_center(cv, x + 52, y + 166, t16, ed_rgb(FQ_MUTED), "未阅读");
             }
         } else {
-            int idx = i - oc;
-            const ed_book_t *bk = ed_books_get(idx);
-            if (!bk) continue;
-            ed_draw_cover(cv, x, y, 104, 140, 10, bk->color_top, bk->color_bottom, bk->title, bk->author, true);
-            ed_text_draw_ellipsis(cv, x + 4, y + 145, t16, ed_rgb(FQ_TEXT), bk->title, 96);
-            if (local_has_progress(idx)) {
-                int ch = local_saved_chapter(idx);
-                int pct = (ch + 1) * 100 / (bk->chapter_count > 0 ? bk->chapter_count : 1);
-                if (pct > 100) pct = 100;
-                char pg[32];
-                snprintf(pg, sizeof(pg), "已读 %d%%", pct);
-                int mw = ed_text_width(t16, pg);
-                ed_text_draw(cv, x + (104 - mw) / 2, y + 166, t16, ed_rgb(FQ_COLOR), pg);
-            } else {
-                ed_text_draw_center(cv, x + 52, y + 166, t16, ed_rgb(FQ_MUTED), "未阅读");
-            }
+            const ed_txt_book_t *lb = ed_txt_get(i - online_n);
+            if (!lb) continue;
+            uint32_t ctop = FQ_COLOR, cbot = FQ_COLOR_DARK;
+            ed_online_colors(lb->filename, &ctop, &cbot);
+            ed_draw_cover(cv, x, y, 104, 140, 10, ctop, cbot, lb->title, lb->author, true);
+            ed_text_draw_ellipsis(cv, x + 4, y + 145, t16, ed_rgb(FQ_TEXT), lb->title, 96);
+            ed_text_draw_center(cv, x + 52, y + 166, t16,
+                                local_has_progress(lb->filename) ? ed_rgb(FQ_COLOR) : ed_rgb(FQ_MUTED),
+                                local_has_progress(lb->filename) ? "本地 · 已读" : "本地 TXT");
         }
     }
 }
@@ -949,7 +1081,6 @@ typedef struct {
     int hot_title_y, hot_y;
     int hist_title_y, hist_y;
     int res_title_y, res_y;
-    int local_title_y, local_y;
     int total_h;
 } store_layout_t;
 
@@ -992,10 +1123,6 @@ static void store_layout_calc(store_layout_t *L)
         L->res_y = y;
         y += rn * 100 + 8;
     }
-    L->local_title_y = y;
-    y += 30;
-    L->local_y = y;
-    y += ed_books_count() * 92 + 8;
     L->total_h = y + 22;
 }
 
@@ -1017,22 +1144,6 @@ static void draw_result_row(ed_canvas_t *cv, int y, const ed_online_meta_t *m)
     ed_text_draw_ellipsis(cv, 94, y + 34, t16, ed_rgb(FQ_MUTED), meta, 366);
     ed_text_draw_ellipsis(cv, 94, y + 60, t16, ed_rgb(0x6A655E), m->intro, 366);
     ed_fill_rect(cv, 94, y + 98, 370, 1, ed_rgb(FQ_LINE));
-}
-
-static void draw_local_row(ed_canvas_t *cv, int y, int idx)
-{
-    const ed_font_t *t16 = f16(), *t20 = f20(), *t24 = f24();
-    const ed_book_t *bk = ed_books_get(idx);
-    if (!bk) return;
-    ed_draw_cover(cv, 20, y + 8, 58, 80, 8, bk->color_top, bk->color_bottom, bk->title, NULL, false);
-    ed_text_draw_ellipsis(cv, 94, y + 6, t20, ed_rgb(FQ_TEXT), bk->title, 190);
-    draw_chip(cv, 94 + ed_text_width(t20, bk->title) + 10, y + 8, bk->category, ed_rgb(FQ_COLOR), ed_rgb(FQ_SOFT));
-    char sub[96];
-    snprintf(sub, sizeof(sub), "%s · %d 回", bk->author, bk->chapter_count);
-    ed_text_draw(cv, 94, y + 36, t16, ed_rgb(FQ_MUTED), sub);
-    ed_text_draw_ellipsis(cv, 94, y + 60, t16, ed_rgb(0x6A655E), bk->intro, 366);
-    ed_fill_rect(cv, 94, y + 90, 370, 1, ed_rgb(FQ_LINE));
-    (void)t24;
 }
 
 static void draw_store(ed_canvas_t *cv)
@@ -1097,11 +1208,6 @@ static void draw_store(ed_canvas_t *cv)
         }
     }
 
-    /* local public domain books */
-    ed_text_draw(cv, 20, base + L.local_title_y, t20, ed_rgb(FQ_TEXT), "本地公版经典");
-    for (int i = 0; i < ed_books_count(); i++) {
-        draw_local_row(cv, base + L.local_y + i * 92, i);
-    }
 }
 
 /* ---------------- home: mine / 我的 ---------------- */
@@ -1132,11 +1238,6 @@ static void draw_mine(ed_canvas_t *cv)
     int books = shelf_total();
     int minutes = ed_prefs_get_int("fq_read_min", 0);
     int chs = 0;
-    for (int i = 0; i < ed_books_count(); i++) {
-        char k[32];
-        snprintf(k, sizeof(k), "fq_ch_%d", i);
-        chs += ed_prefs_get_int(k, 0);
-    }
     for (int i = 0; i < ed_online_shelf_count(); i++) {
         const ed_online_book_t *b = ed_online_shelf_get(i);
         if (b && online_has_progress(b)) chs += b->last_chapter + 1;
@@ -1160,11 +1261,12 @@ static void draw_mine(ed_canvas_t *cv)
     y += 64 + 12;
     ed_fill_round_rect(cv, 16, y, 448, 144, 14, ed_rgb(FQ_CARD));
     ed_stroke_round_rect(cv, 16, y, 448, 144, 14, 1, ed_rgb(FQ_LINE), 255);
-    static const char *themes[3] = {"日间", "护眼", "夜间"};
+    static const char *themes[4] = {"原色", "护眼", "夜间", "羊皮纸"};
     const char *fvals[3] = {"小号 16", "中号 20", "大号 24"};
     int fsz = s.font_px <= 16 ? 0 : (s.font_px <= 20 ? 1 : 2);
+    int tidx = s.theme < 0 ? 0 : (s.theme > 3 ? 3 : s.theme);
     const char *rows[3][2] = {
-        {"阅读主题", themes[s.theme < 0 ? 0 : (s.theme > 2 ? 2 : s.theme)]},
+        {"阅读主题", themes[tidx]},
         {"正文字号", fvals[fsz]},
         {"阅读记录", "清除进度"},
     };
@@ -1184,7 +1286,7 @@ static void draw_mine(ed_canvas_t *cv)
     ed_stroke_round_rect(cv, 16, y, 448, 116, 14, 1, ed_rgb(FQ_LINE), 255);
     ed_text_draw(cv, 32, y + 12, t20, ed_rgb(FQ_TEXT), "关于");
     draw_wrapped(cv, 32, y + 42, 416, t16, ed_rgb(FQ_MUTED),
-                 "兼容番茄免费小说：连接家庭 Wi-Fi 后可在书城在线搜索、加载目录并阅读，断网时仍可阅读内置公版经典。",
+                 "兼容番茄免费小说阅读体验：连接 Wi-Fi 后可在书城搜索并在线阅读；手机网页上传的 UTF-8 TXT 会自动分章加入书架，离线也能阅读。",
                  3, 23);
 }
 
@@ -1344,24 +1446,15 @@ static void draw_search(ed_canvas_t *cv)
 
 static int detail_content_height(void)
 {
-    if (s.online) {
-        int n = ed_online_cat_count();
-        return 396 + (n > 0 ? n : 1) * 46 + 34;
-    }
-    const ed_book_t *bk = ed_books_get(s.book);
-    int n = bk ? bk->chapter_count : 0;
-    return 396 + n * 46 + 30;
+    int n = s.online ? ed_online_cat_count() : ed_txt_chapter_count();
+    return 396 + (n > 0 ? n : 1) * 46 + 34;
 }
 
 static int catalog_content_height(void)
 {
-    if (s.online) {
-        int n = ed_online_cat_count();
-        if (n <= 0) return 150;
-        return 8 + n * 48 + (ed_online_cat_has_more() ? 56 : 0) + 24;
-    }
-    const ed_book_t *bk = ed_books_get(s.book);
-    return 8 + (bk ? bk->chapter_count : 0) * 48 + 22;
+    int n = s.online ? ed_online_cat_count() : ed_txt_chapter_count();
+    if (n <= 0) return 150;
+    return 8 + n * 48 + ((s.online && ed_online_cat_has_more()) ? 56 : 0) + 24;
 }
 
 static int search_content_height(void)
@@ -1402,30 +1495,17 @@ static void clamp_scroll(void)
 static void draw_detail(ed_canvas_t *cv)
 {
     const ed_font_t *t16 = f16(), *t20 = f20(), *t24 = f24();
-    const char *title = "", *author = "", *category = "", *intro = "", *score = "";
+    const ed_online_book_t *b = s.online ? ed_online_cur() : NULL;
+    if (s.online && !b) return;
+    if (!s.online && !ed_txt_selected()) return;
+    const char *title = s.online ? b->title : ed_txt_book_title();
+    const char *author = s.online ? b->author : ed_txt_book_author();
+    const char *intro = s.online ? b->intro : ed_txt_book_intro();
+    const char *category = s.online ? b->category : "本地 TXT";
+    int total_ch = s.online ? b->chapter_total : ed_txt_chapter_count();
+    const char *idkey = s.online ? b->id : ed_txt_filename();
     uint32_t ctop = FQ_COLOR, cbot = FQ_COLOR_DARK;
-    int total_ch = 0;
-    if (s.online) {
-        const ed_online_book_t *b = ed_online_cur();
-        if (!b) return;
-        title = b->title;
-        author = b->author;
-        category = b->category;
-        intro = b->intro;
-        score = b->score;
-        total_ch = b->chapter_total;
-        ed_online_colors(b->id, &ctop, &cbot);
-    } else {
-        const ed_book_t *bk = ed_books_get(s.book);
-        if (!bk) return;
-        title = bk->title;
-        author = bk->author;
-        category = bk->category;
-        intro = bk->intro;
-        total_ch = bk->chapter_count;
-        ctop = bk->color_top;
-        cbot = bk->color_bottom;
-    }
+    ed_online_colors(idkey, &ctop, &cbot);
     int base = FQ_HEADER_BOTTOM - s.scroll;
     ed_draw_cover(cv, 24, base + 10, 120, 160, 10, ctop, cbot, title, author, true);
     ed_text_draw_ellipsis(cv, 164, base + 14, t24, ed_rgb(FQ_TEXT), title, 292);
@@ -1436,90 +1516,63 @@ static void draw_detail(ed_canvas_t *cv)
         if (total_ch > 0) snprintf(info, sizeof(info), "在线书城 · 共 %d 章", total_ch);
         else snprintf(info, sizeof(info), "在线书城 · 连载中");
     } else {
-        snprintf(info, sizeof(info), "公版免费 · 已收录 %d 回", total_ch);
+        snprintf(info, sizeof(info), "本地导入 · 共 %d 章", total_ch);
     }
     ed_text_draw(cv, 164, base + 114, t16, ed_rgb(FQ_MUTED), info);
+    char sc[40];
     if (s.online) {
-        char sc[40];
-        if (score[0]) snprintf(sc, sizeof(sc), "★ %s 分 · 在线可读", score);
+        if (b->score[0]) snprintf(sc, sizeof(sc), "★ %s 分 · 在线可读", b->score);
         else snprintf(sc, sizeof(sc), "★ 在线书城 · 免费阅读");
-        ed_text_draw_ellipsis(cv, 164, base + 142, t16, ed_rgb(FQ_COLOR), sc, 292);
     } else {
-        ed_text_draw(cv, 164, base + 142, t16, ed_rgb(FQ_COLOR), "★ 4.8 分  经典必读");
+        snprintf(sc, sizeof(sc), "★ 本地 TXT · 离线可读");
     }
+    ed_text_draw_ellipsis(cv, 164, base + 142, t16, ed_rgb(FQ_COLOR), sc, 292);
     draw_wrapped(cv, 24, base + 192, 432, t16, ed_rgb(0x6A655E), intro[0] ? intro : "暂无简介", 4, 24);
-    /* buttons */
     int by = base + 300;
     ed_fill_round_rect(cv, 24, by, 208, 48, 12, ed_rgb(0xEAE6DF));
     ed_text_draw_center(cv, 128, by + (48 - t20->line_height) / 2, t20, ed_rgb(FQ_TEXT), "查看目录");
     ed_fill_round_rect(cv, 248, by, 208, 48, 12, ed_rgb(FQ_COLOR));
-    bool has_prog = false;
-    if (s.online) {
-        const ed_online_book_t *b = ed_online_cur();
-        has_prog = online_has_progress(b);
-    } else {
-        has_prog = local_has_progress(s.book);
-    }
+    bool has_prog = s.online ? online_has_progress(b) : local_has_progress(ed_txt_filename());
     ed_text_draw_center(cv, 352, by + (48 - t20->line_height) / 2, t20, ed_rgb(0xFFFFFF),
                         has_prog ? "继续阅读" : "开始阅读");
-    /* catalog section */
     ed_text_draw(cv, 24, base + 364, t20, ed_rgb(FQ_TEXT), "目录");
     char cnt[32];
-    if (s.online) {
-        if (total_ch > 0) snprintf(cnt, sizeof(cnt), "共 %d 章", total_ch);
-        else snprintf(cnt, sizeof(cnt), "在线目录");
-    } else {
-        snprintf(cnt, sizeof(cnt), "共 %d 回", total_ch);
-    }
+    if (total_ch > 0) snprintf(cnt, sizeof(cnt), "共 %d 章", total_ch);
+    else snprintf(cnt, sizeof(cnt), "在线目录");
     ed_text_draw_right(cv, 456, base + 367, t16, ed_rgb(FQ_MUTED), cnt);
-    if (s.online) {
-        int cc = ed_online_cat_count();
-        if (cc == 0) {
-            if (s.cat_loading) {
-                ed_text_draw_center(cv, 240, base + 396 + 14, t16, ed_rgb(FQ_MUTED), "正在加载目录…");
-            } else {
-                ed_fill_round_rect(cv, 24, base + 396, 432, 46, 12, ed_rgb(FQ_SOFT));
-                ed_text_draw_center(cv, 240, base + 396 + 10, t16, ed_rgb(FQ_COLOR), "目录加载失败，点击重试");
-            }
-            return;
-        }
-        const ed_online_book_t *b = ed_online_cur();
-        int last = (b && online_has_progress(b)) ? b->last_chapter : -1;
-        for (int i = 0; i < cc; i++) {
-            const ed_online_chapter_t *c = ed_online_cat_get(i);
-            if (!c) continue;
-            int ry = base + 396 + i * 46;
-            if (ry > ED_SCREEN_H || ry + 46 < FQ_HEADER_BOTTOM) continue;
-            if (i == last) {
-                ed_text_draw_ellipsis(cv, 24, ry + 10, t16, ed_rgb(FQ_COLOR), c->title, 380);
-                ed_fill_circle(cv, 448, ry + 22, 4, ed_rgb(FQ_COLOR));
-            } else {
-                ed_text_draw_ellipsis(cv, 24, ry + 10, t16, ed_rgb(FQ_TEXT), c->title, c->locked ? 392 : 416);
-            }
-            if (c->locked) ed_icon_draw(cv, "lock", 426, ry + 12, 20, ed_rgb(0xC98A2E), 255);
-            if (i < cc - 1) ed_fill_rect(cv, 24, ry + 45, 432, 1, ed_rgb(FQ_LINE));
+    int cc = s.online ? ed_online_cat_count() : ed_txt_chapter_count();
+    if (cc == 0) {
+        if (s.cat_loading) {
+            ed_text_draw_center(cv, 240, base + 396 + 14, t16, ed_rgb(FQ_MUTED), "正在加载目录…");
+        } else {
+            ed_fill_round_rect(cv, 24, base + 396, 432, 46, 12, ed_rgb(FQ_SOFT));
+            ed_text_draw_center(cv, 240, base + 396 + 10, t16, ed_rgb(FQ_COLOR), "目录加载失败，点击重试");
         }
         return;
     }
-    const ed_book_t *bk = ed_books_get(s.book);
-    if (!bk) return;
-    int last = local_has_progress(s.book) ? local_saved_chapter(s.book) : -1;
-    for (int i = 0; i < bk->chapter_count; i++) {
+    int last = s.online ? (online_has_progress(b) ? b->last_chapter : -1)
+                        : (local_has_progress(ed_txt_filename()) ? local_saved_chapter(ed_txt_filename()) : -1);
+    for (int i = 0; i < cc; i++) {
+        const char *ctitle = NULL;
+        bool locked = false;
+        if (s.online) {
+            const ed_online_chapter_t *c = ed_online_cat_get(i);
+            if (!c) continue;
+            ctitle = c->title;
+            locked = c->locked;
+        } else {
+            ctitle = ed_txt_chapter_title(i);
+        }
         int ry = base + 396 + i * 46;
         if (ry > ED_SCREEN_H || ry + 46 < FQ_HEADER_BOTTOM) continue;
-        const char *ct = NULL;
-        int ctl = 0;
-        if (!ed_books_chapter(s.book, i, &ct, &ctl, NULL, NULL)) continue;
-        char line[128];
-        int maxb = ctl < 110 ? ctl : 110;
-        snprintf(line, sizeof(line), "%.*s", maxb, ct ? ct : "");
         if (i == last) {
-            ed_text_draw(cv, 24, ry + 10, t16, ed_rgb(FQ_COLOR), line);
-            ed_fill_circle(cv, 452, ry + 22, 4, ed_rgb(FQ_COLOR));
+            ed_text_draw_ellipsis(cv, 24, ry + 10, t16, ed_rgb(FQ_COLOR), ctitle, 380);
+            ed_fill_circle(cv, 448, ry + 22, 4, ed_rgb(FQ_COLOR));
         } else {
-            ed_text_draw_ellipsis(cv, 24, ry + 10, t16, ed_rgb(FQ_TEXT), line, 416);
+            ed_text_draw_ellipsis(cv, 24, ry + 10, t16, ed_rgb(FQ_TEXT), ctitle, locked ? 392 : 416);
         }
-        if (i < bk->chapter_count - 1) ed_fill_rect(cv, 24, ry + 45, 432, 1, ed_rgb(FQ_LINE));
+        if (locked) ed_icon_draw(cv, "lock", 426, ry + 12, 20, ed_rgb(0xC98A2E), 255);
+        if (i < cc - 1) ed_fill_rect(cv, 24, ry + 45, 432, 1, ed_rgb(FQ_LINE));
     }
 }
 
@@ -1527,166 +1580,312 @@ static void draw_catalog(ed_canvas_t *cv)
 {
     const ed_font_t *t16 = f16();
     int base = FQ_HEADER_BOTTOM + 8 - s.scroll;
-    if (s.online) {
-        const ed_online_book_t *b = ed_online_cur();
-        if (!b) return;
-        int cc = ed_online_cat_count();
-        if (cc == 0) {
-            if (s.cat_loading) {
-                ed_text_draw_center(cv, 240, base + 34, t16, ed_rgb(FQ_MUTED), "正在加载目录…");
-            } else {
-                ed_fill_round_rect(cv, 24, base + 8, 432, 46, 14, ed_rgb(FQ_SOFT));
-                ed_text_draw_center(cv, 240, base + 20, t16, ed_rgb(FQ_COLOR), "点击加载目录");
-            }
-            return;
-        }
-        int cur = online_has_progress(b) ? b->last_chapter : -1;
-        for (int i = 0; i < cc; i++) {
-            const ed_online_chapter_t *c = ed_online_cat_get(i);
-            if (!c) continue;
-            int ry = base + i * 48;
-            if (ry > ED_SCREEN_H || ry + 48 < FQ_HEADER_BOTTOM) continue;
-            if (i == cur) {
-                ed_fill_round_rect(cv, 16, ry + 2, 448, 42, 10, ed_rgb(FQ_SOFT));
-                ed_text_draw_ellipsis(cv, 28, ry + 12, t16, ed_rgb(FQ_COLOR), c->title, 372);
-                ed_icon_draw(cv, "bookmark", 420, ry + 11, 24, ed_rgb(FQ_COLOR), 255);
-            } else {
-                ed_text_draw_ellipsis(cv, 28, ry + 12, t16, ed_rgb(FQ_TEXT), c->title, c->locked ? 400 : 420);
-            }
-            if (c->locked) ed_icon_draw(cv, "lock", 434, ry + 14, 20, ed_rgb(0xC98A2E), 255);
-            ed_fill_rect(cv, 24, ry + 47, 432, 1, ed_rgb(FQ_LINE));
-        }
-        if (ed_online_cat_has_more()) {
-            int ly = base + cc * 48;
-            if (s.cat_loading) {
-                ed_text_draw_center(cv, 240, ly + 12, t16, ed_rgb(FQ_MUTED), "正在加载更多章节…");
-            } else {
-                ed_fill_round_rect(cv, 60, ly + 2, 360, 42, 21, ed_rgb(FQ_SOFT));
-                ed_text_draw_center(cv, 240, ly + 12, t16, ed_rgb(FQ_COLOR), "加载更多章节");
-            }
+    const ed_online_book_t *b = s.online ? ed_online_cur() : NULL;
+    if (s.online && !b) return;
+    if (!s.online && !ed_txt_selected()) return;
+    int cc = s.online ? ed_online_cat_count() : ed_txt_chapter_count();
+    if (cc == 0) {
+        if (s.online && s.cat_loading) {
+            ed_text_draw_center(cv, 240, base + 34, t16, ed_rgb(FQ_MUTED), "正在加载目录…");
+        } else if (s.online) {
+            ed_fill_round_rect(cv, 24, base + 8, 432, 46, 14, ed_rgb(FQ_SOFT));
+            ed_text_draw_center(cv, 240, base + 20, t16, ed_rgb(FQ_COLOR), "点击加载目录");
         }
         return;
     }
-    const ed_book_t *bk = ed_books_get(s.book);
-    if (!bk) return;
-    int cur = (local_has_progress(s.book) && s.page == FQ_READER) ? s.chapter
-              : (s.catalog_from_reader ? s.chapter : (local_has_progress(s.book) ? local_saved_chapter(s.book) : -1));
-    for (int i = 0; i < bk->chapter_count; i++) {
+    int cur;
+    if (s.catalog_from_reader) cur = s.chapter;
+    else if (s.online) cur = online_has_progress(b) ? b->last_chapter : -1;
+    else cur = local_has_progress(ed_txt_filename()) ? local_saved_chapter(ed_txt_filename()) : -1;
+    for (int i = 0; i < cc; i++) {
+        const char *ctitle = NULL;
+        bool locked = false;
+        if (s.online) {
+            const ed_online_chapter_t *c = ed_online_cat_get(i);
+            if (!c) continue;
+            ctitle = c->title;
+            locked = c->locked;
+        } else {
+            ctitle = ed_txt_chapter_title(i);
+        }
         int ry = base + i * 48;
         if (ry > ED_SCREEN_H || ry + 48 < FQ_HEADER_BOTTOM) continue;
-        const char *ct = NULL;
-        int ctl = 0;
-        if (!ed_books_chapter(s.book, i, &ct, &ctl, NULL, NULL)) continue;
-        char line[128];
-        int maxb = ctl < 110 ? ctl : 110;
-        snprintf(line, sizeof(line), "%.*s", maxb, ct ? ct : "");
         if (i == cur) {
             ed_fill_round_rect(cv, 16, ry + 2, 448, 42, 10, ed_rgb(FQ_SOFT));
-            ed_text_draw_ellipsis(cv, 28, ry + 12, t16, ed_rgb(FQ_COLOR), line, 380);
-            ed_icon_draw(cv, "bookmark", 436, ry + 11, 24, ed_rgb(FQ_COLOR), 255);
+            ed_text_draw_ellipsis(cv, 28, ry + 12, t16, ed_rgb(FQ_COLOR), ctitle, 372);
+            ed_icon_draw(cv, "bookmark", 420, ry + 11, 24, ed_rgb(FQ_COLOR), 255);
         } else {
-            ed_text_draw_ellipsis(cv, 28, ry + 12, t16, ed_rgb(FQ_TEXT), line, 416);
+            ed_text_draw_ellipsis(cv, 28, ry + 12, t16, ed_rgb(FQ_TEXT), ctitle, locked ? 400 : 420);
         }
+        if (locked) ed_icon_draw(cv, "lock", 434, ry + 14, 20, ed_rgb(0xC98A2E), 255);
         ed_fill_rect(cv, 24, ry + 47, 432, 1, ed_rgb(FQ_LINE));
+    }
+    if (s.online && ed_online_cat_has_more()) {
+        int ly = base + cc * 48;
+        if (s.cat_loading) {
+            ed_text_draw_center(cv, 240, ly + 12, t16, ed_rgb(FQ_MUTED), "正在加载更多章节…");
+        } else {
+            ed_fill_round_rect(cv, 60, ly + 2, 360, 42, 21, ed_rgb(FQ_SOFT));
+            ed_text_draw_center(cv, 240, ly + 12, t16, ed_rgb(FQ_COLOR), "加载更多章节");
+        }
     }
 }
 
 /* ---------------- reader ---------------- */
 
-static void draw_reader(ed_canvas_t *cv)
+static int reader_line_height(void)
+{
+    const ed_font_t *font = ed_font_get(s.font_px);
+    return (font ? font->line_height : 28) + (s.font_px >= 24 ? 10 : 8);
+}
+
+static void draw_reader_page(ed_canvas_t *cv)
 {
     ed_color_t bg, fg, muted;
     theme_colors(&bg, &fg, &muted);
     ed_fill_rect(cv, 0, ED_CONTENT_Y, ED_SCREEN_W, ED_CONTENT_H, bg);
-    const ed_font_t *t16 = f16(), *t20 = f20();
-    if (s.online && s.reader_loading) {
-        char label[140];
-        cur_chapter_label(s.chapter, label, sizeof(label));
-        ed_text_draw_ellipsis(cv, 22, ED_CONTENT_Y + 4, t16, muted, label, 436);
-        ed_text_draw_center(cv, 240, 210, t20, fg, "正在加载章节…");
-        ed_text_draw_center(cv, 240, 246, t16, muted, "请稍候");
-        return;
-    }
-    if (s.online && s.reader_error[0]) {
-        char label[140];
-        cur_chapter_label(s.chapter, label, sizeof(label));
-        ed_text_draw_ellipsis(cv, 22, ED_CONTENT_Y + 4, t16, muted, label, 436);
-        ed_text_draw_center(cv, 240, 148, t20, fg, "章节加载失败");
-        ed_draw_wrapped(cv, 40, 186, 400, t16, muted, s.reader_error, 3, 24);
-        ed_fill_round_rect(cv, 120, 290, 240, 46, 12, ed_rgb(FQ_COLOR));
-        ed_text_draw_center(cv, 240, 290 + (46 - t20->line_height) / 2, t20, ed_rgb(0xFFFFFF), "重新加载");
-        ed_text_draw_center(cv, 240, 352, t16, ed_rgb(FQ_COLOR_LIGHT), "返回详情");
-        ed_text_draw_center(cv, 240, 390, t16, muted, "锁定章节可在手机网页保存 Cookie 后重试");
-        return;
-    }
-    ensure_layout();
-    const ed_font_t *font = ed_font_get(s.font_px);
-    /* chapter title */
+    const ed_font_t *t16 = f16(), *font = ed_font_get(s.font_px);
+    char label[140];
     if (s.cur_title && s.cur_title_len > 0) {
-        char title[128];
         int n = s.cur_title_len < 110 ? s.cur_title_len : 110;
-        snprintf(title, sizeof(title), "%.*s", n, s.cur_title);
-        ed_text_draw_ellipsis(cv, 22, ED_CONTENT_Y + 4, t16, muted, title, 436);
+        snprintf(label, sizeof(label), "%.*s", n, s.cur_title);
+    } else {
+        cur_chapter_label(s.chapter, label, sizeof(label));
     }
-    /* text lines */
-    int line_h = font->line_height + 6;
+    ed_text_draw_ellipsis(cv, 24, ED_CONTENT_Y + 10, t16, muted, label, 432);
+    int line_h = reader_line_height();
     int first = s.page_in_ch * s.lines_per_page;
     int y = s.reader_top;
-    int dx = 0;
-    if (s.page_slide != 0 && s.page_ms < 150) {
-        int inv = 150 - (int)s.page_ms;
-        dx = s.page_slide * inv * inv * 26 / (150 * 150);
-    }
     for (int i = 0; i < s.lines_per_page; i++) {
         int li = first + i;
         if (li >= s.line_count) break;
         fq_line_t *ln = &s.lines[li];
         if (ln->len > 0 && s.cur_text) {
-            ed_text_draw_bytes(cv, 22 + ln->indent + dx, y, font, fg, s.cur_text + ln->off, ln->len);
+            ed_text_draw_bytes(cv, 24 + ln->indent, y, font, fg, s.cur_text + ln->off, ln->len);
         }
         y += line_h;
     }
-    /* footer */
     int total = total_pages();
+    bool last_page = (s.page_in_ch == total - 1);
+    if (last_page) {
+        int used = s.line_count - first;
+        if (used < 0) used = 0;
+        if (used > s.lines_per_page) used = s.lines_per_page;
+        int end_y = s.reader_top + used * line_h;
+        if (end_y + 26 <= s.reader_bottom) {
+            ed_text_draw_center(cv, 240, end_y + 2, t16, muted, "本章完");
+        }
+        if (end_y + 70 <= s.reader_bottom) {
+            int bx = 160, by = end_y + 26, bw = 160, bh = 40;
+            ed_fill_round_rect(cv, bx, by, bw, bh, 20, ed_rgb(FQ_COLOR));
+            ed_text_draw_center(cv, 240, by + (bh - t16->line_height) / 2, t16, ed_rgb(0xFFFFFF), "下一章");
+            s.next_x = bx;
+            s.next_y = by;
+            s.next_w = bw;
+            s.next_h = bh;
+        }
+    }
     int chapters = cur_total_chapters();
     if (chapters <= 0) chapters = 1;
     int pct = (s.chapter * 100 + (s.page_in_ch * 100) / total) / chapters;
     if (pct > 100) pct = 100;
-    char left[64], right[16];
-    snprintf(left, sizeof(left), "第 %d/%d 页 · 第 %d/%d %s", s.page_in_ch + 1, total, s.chapter + 1, chapters,
-             s.online ? "章" : "回");
-    snprintf(right, sizeof(right), "%d%%", pct);
-    int fy = ED_CONTENT_BOTTOM - 26;
-    ed_text_draw(cv, 22, fy, t16, muted, left);
-    ed_text_draw_right(cv, 458, fy, t16, muted, right);
-    /* progress hairline */
-    ed_fill_rect(cv, 0, ED_CONTENT_BOTTOM - 2, ED_SCREEN_W, 2, ed_rgb(0x000000));
-    ed_fill_rect_a(cv, 0, ED_CONTENT_BOTTOM - 2, ED_SCREEN_W, 2, ed_rgb(0xFFFFFF), 12);
-    ed_fill_rect(cv, 0, ED_CONTENT_BOTTOM - 2, ED_SCREEN_W * pct / 100, 2, ed_rgb(FQ_COLOR));
+    int fy = ED_CONTENT_BOTTOM - 32;
+    char left[48];
+    snprintf(left, sizeof(left), "第 %d/%d 页", s.page_in_ch + 1, total);
+    ed_text_draw(cv, 24, fy, t16, muted, left);
+    if (last_page) {
+        ed_text_draw_right(cv, 456, fy, t16, ed_rgb(FQ_COLOR), "下一章");
+        if (s.next_w == 0) {
+            s.next_x = 356;
+            s.next_y = fy - 4;
+            s.next_w = 102;
+            s.next_h = 30;
+        }
+    } else {
+        char right[16];
+        snprintf(right, sizeof(right), "%d%%", pct);
+        ed_text_draw_right(cv, 456, fy, t16, muted, right);
+    }
+    int bar_y = ED_CONTENT_BOTTOM - 10;
+    ed_fill_round_rect(cv, 24, bar_y, 432, 3, 1, ed_rgb(FQ_LINE));
+    int bar_w = 432 * pct / 100;
+    if (bar_w > 0) ed_fill_round_rect(cv, 24, bar_y, bar_w < 3 ? 3 : bar_w, 3, 1, ed_rgb(FQ_COLOR));
+}
 
+static int sheet_base_y(void)
+{
+    return ED_CONTENT_BOTTOM - FQ_SHEET_H;
+}
+
+static int font_stop_x(int idx)
+{
+    return 148 + idx * 90;
+}
+
+static void draw_settings_sheet(ed_canvas_t *cv)
+{
+    if (s.sheet_p <= 0) return;
+    const ed_font_t *t16 = f16(), *t20 = f20();
+    ed_color_t card, text, muted, line;
+    theme_sheet_colors(&card, &text, &muted, &line);
+    ed_color_t surface = (s.theme == 2) ? ed_rgb(0x2A2C31) : ed_rgb(0xF4F0E8);
+    ed_canvas_set_clip(cv, 0, ED_CONTENT_Y, ED_SCREEN_W, ED_CONTENT_H);
+    ed_fill_rect_a(cv, 0, ED_CONTENT_Y, ED_SCREEN_W, ED_CONTENT_H, ed_rgb(0x000000),
+                   (uint8_t)(40 * s.sheet_p / 100));
+    int sy = ED_CONTENT_BOTTOM - FQ_SHEET_H * s.sheet_p / 100;
+    ed_fill_round_rect(cv, 0, sy, ED_SCREEN_W, FQ_SHEET_H + 28, 22, card);
+    ed_text_draw(cv, 24, sy + 12, t20, text, "阅读设置");
+    ed_icon_draw(cv, "close", 436, sy + 14, 22, muted, 255);
+    ed_fill_rect(cv, 24, sy + 46, 432, 1, line);
+
+    /* font size row */
+    ed_text_draw(cv, 24, sy + 66, t16, muted, "字号");
+    ed_fill_round_rect(cv, 88, sy + 56, 46, 36, 10, surface);
+    ed_text_draw_center(cv, 111, sy + 56 + (36 - t16->line_height) / 2, t16, text, "A-");
+    ed_fill_round_rect(cv, 340, sy + 56, 46, 36, 10, surface);
+    ed_text_draw_center(cv, 363, sy + 56 + (36 - t16->line_height) / 2, t16, text, "A+");
+    int fsz = s.font_px <= 16 ? 0 : (s.font_px <= 20 ? 1 : 2);
+    int kx = font_stop_x(fsz);
+    ed_fill_round_rect(cv, 148, sy + 72, 180, 4, 2, line);
+    ed_fill_round_rect(cv, 148, sy + 72, kx - 148 + 2, 4, 2, ed_rgb(FQ_COLOR));
+    for (int i = 0; i < 3; i++) {
+        ed_fill_circle(cv, font_stop_x(i), sy + 74, i == fsz ? 6 : 3, ed_rgb(FQ_COLOR));
+    }
+    ed_fill_circle(cv, kx, sy + 74, 9, ed_rgb(FQ_COLOR));
+    ed_fill_circle(cv, kx, sy + 74, 4, card);
+    char fsv[16];
+    snprintf(fsv, sizeof(fsv), "%d", s.font_px);
+    ed_text_draw_right(cv, 456, sy + 66, t16, muted, fsv);
+
+    /* background themes */
+    ed_text_draw(cv, 24, sy + 112, t16, muted, "背景");
+    static const int centers[4] = {112, 200, 288, 376};
+    for (int i = 0; i < 4; i++) {
+        int cx = centers[i];
+        int cy = sy + 126;
+        ed_color_t sw = ed_rgb(theme_swatch(i));
+        if (i == s.theme) {
+            ed_fill_circle(cv, cx, cy, 20, ed_rgb(FQ_COLOR));
+            ed_fill_circle(cv, cx, cy, 17, sw);
+            ed_icon_draw_center(cv, "check", cx, cy, 14, i == 2 ? ed_rgb(0xFFFFFF) : ed_rgb(0x27231E), 255);
+        } else {
+            ed_fill_circle(cv, cx, cy, 19, line);
+            ed_fill_circle(cv, cx, cy, 17, sw);
+        }
+        ed_text_draw_center(cv, cx, sy + 150, t16, i == s.theme ? ed_rgb(FQ_COLOR) : muted, THEME_NAMES[i]);
+    }
+    ed_fill_rect(cv, 24, sy + 182, 432, 1, line);
+
+    /* brightness row */
+    ed_text_draw(cv, 24, sy + 198, t16, muted, "亮度");
+    ed_icon_draw(cv, "sun", 68, sy + 195, 18, muted, 255);
+    int btrack_x = 96, btrack_w = 244;
+    int bratio = (s.brightness - 5) * 100 / 95;
+    if (bratio < 0) bratio = 0;
+    if (bratio > 100) bratio = 100;
+    int bx = btrack_x + btrack_w * bratio / 100;
+    ed_fill_round_rect(cv, btrack_x, sy + 206, btrack_w, 4, 2, line);
+    ed_fill_round_rect(cv, btrack_x, sy + 206, bx - btrack_x + 2, 4, 2, ed_rgb(FQ_COLOR));
+    ed_fill_circle(cv, bx, sy + 208, 9, ed_rgb(FQ_COLOR));
+    ed_fill_circle(cv, bx, sy + 208, 4, card);
+    char bpct[16];
+    snprintf(bpct, sizeof(bpct), "%d%%", s.brightness);
+    ed_text_draw_right(cv, 456, sy + 198, t16, muted, bpct);
+    ed_canvas_reset_clip(cv);
+}
+
+static void draw_reader_chrome(ed_canvas_t *cv)
+{
+    const ed_font_t *t16 = f16(), *t20 = f20();
     int mp = s.menu_p;
-    if (s.menu_open || mp > 0) {
+    if (mp > 0) {
         ed_canvas_set_clip(cv, 0, ED_CONTENT_Y, ED_SCREEN_W, ED_CONTENT_H);
-        ed_fill_rect_a(cv, 0, ED_CONTENT_Y, ED_SCREEN_W, ED_CONTENT_H, ed_rgb(0x000000), (uint8_t)(30 * mp / 100));
-        /* top bar slides in */
+        ed_fill_rect_a(cv, 0, ED_CONTENT_Y, ED_SCREEN_W, ED_CONTENT_H, ed_rgb(0x000000),
+                       (uint8_t)(65 * mp / 100));
         int ty = ED_CONTENT_Y - (100 - mp) * 58 / 100;
         ed_fill_rect(cv, 0, ty, ED_SCREEN_W, 58, ed_rgb(0x1B1B1D));
         ed_icon_draw(cv, "back", 14, ty + 17, 24, ed_rgb(0xFFFFFF), 245);
-        ed_text_draw_ellipsis(cv, 50, ty + 16, t20, ed_rgb(0xFFFFFF), cur_title_text(), 330);
-        ed_text_draw(cv, 420, ty + (58 - t16->line_height) / 2, t16, ed_rgb(0xFF9C7A), "目录");
-        /* bottom bar slides up */
-        int by = ED_CONTENT_BOTTOM - 70 * mp / 100;
-        ed_fill_rect(cv, 0, by, ED_SCREEN_W, 70, ed_rgb(0x1B1B1D));
-        static const char *icons[5] = {"catalog", "sun", "font", "arrow_left", "arrow_right"};
-        static const char *labels[5] = {"目录", "主题", "字号", "上一章", "下一章"};
-        icons[1] = (s.theme == 2) ? "moon" : "sun";
-        for (int i = 0; i < 5; i++) {
-            int cx = 48 + i * 96;
-            ed_icon_draw_center(cv, icons[i], cx, by + 22, 24, ed_rgb(0xFFFFFF), 245);
-            ed_text_draw_center(cv, cx, by + 38, t16, ed_rgb(0xC8C8D0), labels[i]);
+        ed_text_draw_ellipsis(cv, 50, ty + 7, t20, ed_rgb(0xFFFFFF), cur_title_text(), 366);
+        char chlab[128];
+        cur_chapter_label(s.chapter, chlab, sizeof(chlab));
+        ed_text_draw_ellipsis(cv, 50, ty + 32, t16, ed_rgb(0x9E9EA6), chlab, 360);
+        ed_icon_draw(cv, "gear", 434, ty + 17, 24, ed_rgb(0xFFFFFF), 245);
+
+        int by = ED_CONTENT_BOTTOM - 72 * mp / 100;
+        ed_fill_rect(cv, 0, by, ED_SCREEN_W, 72, ed_rgb(0x1B1B1D));
+        static const char *icons[4] = {"catalog", "moon", "font", "gear"};
+        static const char *labels[4] = {"目录", "夜间", "字号", "设置"};
+        icons[1] = (s.theme == 2) ? "sun" : "moon";
+        labels[1] = (s.theme == 2) ? "日间" : "夜间";
+        for (int i = 0; i < 4; i++) {
+            int cx = 60 + i * 120;
+            ed_icon_draw_center(cv, icons[i], cx, by + 24, 24, ed_rgb(0xFFFFFF), 245);
+            ed_text_draw_center(cv, cx, by + 42, t16, ed_rgb(0xC8C8D0), labels[i]);
         }
         ed_canvas_reset_clip(cv);
     }
+    draw_settings_sheet(cv);
+}
+
+static void draw_reader(ed_canvas_t *cv)
+{
+    ed_color_t bg, fg, muted;
+    theme_colors(&bg, &fg, &muted);
+    s.next_x = s.next_y = s.next_w = s.next_h = 0;
+    const ed_font_t *t16 = f16(), *t20 = f20();
+    if (s.reader_loading) {
+        ed_fill_rect(cv, 0, ED_CONTENT_Y, ED_SCREEN_W, ED_CONTENT_H, bg);
+        char label[140];
+        cur_chapter_label(s.chapter, label, sizeof(label));
+        ed_text_draw_ellipsis(cv, 24, ED_CONTENT_Y + 10, t16, muted, label, 432);
+        char dots[20] = "正在加载章节";
+        int n = (int)((s.anim_ms / 350) % 4);
+        for (int i = 0; i < n; i++) strcat(dots, ".");
+        ed_text_draw_center(cv, 240, 208, t20, fg, dots);
+        ed_text_draw_center(cv, 240, 244, t16, muted, "番茄小说 · 在线书城");
+        return;
+    }
+    if (s.reader_error[0]) {
+        ed_fill_rect(cv, 0, ED_CONTENT_Y, ED_SCREEN_W, ED_CONTENT_H, bg);
+        char label[140];
+        cur_chapter_label(s.chapter, label, sizeof(label));
+        ed_text_draw_ellipsis(cv, 24, ED_CONTENT_Y + 10, t16, muted, label, 432);
+        ed_text_draw_center(cv, 240, 148, t20, fg, "章节加载失败");
+        ed_draw_wrapped(cv, 40, 186, 400, t16, muted, s.reader_error, 3, 24);
+        ed_fill_round_rect(cv, 120, 290, 240, 46, 23, ed_rgb(FQ_COLOR));
+        ed_text_draw_center(cv, 240, 290 + (46 - t20->line_height) / 2, t20, ed_rgb(0xFFFFFF), "重新加载");
+        ed_text_draw_center(cv, 240, 356, t16, ed_rgb(FQ_COLOR), "返回详情");
+        ed_text_draw_center(cv, 240, 394, t16, muted,
+                            s.online ? "锁定章节可在手机网页保存 Cookie 后重试" : "请检查 TXT 文件或重新上传");
+        return;
+    }
+    ensure_layout();
+    draw_reader_page(cv);
+    if (s.page_slide != 0 && s.page_ms < FQ_PAGE_MS && s.page_snap) {
+        int t = (int)(s.page_ms * 1000 / FQ_PAGE_MS);
+        int ease = 1000 - (1000 - t) * (1000 - t) / 1000;
+        int off = ED_SCREEN_W * ease / 1000;
+        if (off < 0) off = 0;
+        if (off > ED_SCREEN_W) off = ED_SCREEN_W;
+        if (off < ED_SCREEN_W && cv->fb) {
+            int width = ED_SCREEN_W - off;
+            for (int y = ED_CONTENT_Y; y < ED_CONTENT_BOTTOM; y++) {
+                uint16_t *dst = cv->fb + y * ED_SCREEN_W;
+                uint16_t *old = s.page_snap + y * ED_SCREEN_W;
+                if (s.page_slide > 0) {
+                    memcpy(dst, old + off, (size_t)width * sizeof(uint16_t));
+                } else {
+                    memcpy(dst + off, old, (size_t)width * sizeof(uint16_t));
+                }
+            }
+            int seam = (s.page_slide > 0) ? width : off;
+            if (seam > 0 && seam < ED_SCREEN_W) {
+                ed_fill_rect_a(cv, seam - 1, ED_CONTENT_Y, 2, ED_CONTENT_H, ed_rgb(0x000000), 45);
+            }
+        }
+        return;
+    }
+    draw_reader_chrome(cv);
 }
 
 /* ---------------- drawing entry ---------------- */
@@ -1736,6 +1935,7 @@ static void draw_tabbar(ed_canvas_t *cv)
 
 static void fanqie_draw(ed_canvas_t *cv)
 {
+    s.last_fb = cv->fb;
     ed_color_t bg = ed_rgb(FQ_BG);
     if (s.page == FQ_READER) {
         ed_color_t tbg, tfg, tmuted;
@@ -1785,7 +1985,7 @@ static bool header_back(void)
     }
     if (s.page == FQ_DETAIL) {
         s.page = FQ_HOME;
-        if (s.online) s.tab = TAB_STORE;
+        s.tab = s.online ? TAB_STORE : TAB_SHELF;
         s.scroll = 0;
         clamp_scroll();
         ed_ui_invalidate();
@@ -1812,12 +2012,22 @@ static void search_input_toast(void)
 static void fq_touch(int x, int y, int phase)
 {
     if (s.page == FQ_READER) {
-        if (s.online && s.reader_loading) return;
-        if (s.online && s.reader_error[0]) {
+        if (s.reader_loading) return;
+        if (s.reader_error[0]) {
             if (phase == ED_TOUCH_UP) {
                 if (ed_hit(x, y, 120, 290, 240, 46)) {
-                    online_begin_chapter_load();
-                } else if (ed_hit(x, y, 150, 344, 180, 40)) {
+                    if (s.online) {
+                        online_begin_chapter_load();
+                    } else {
+                        s.reader_error[0] = 0;
+                        if (!ed_txt_load_chapter(s.chapter)) {
+                            snprintf(s.reader_error, sizeof(s.reader_error), "章节读取失败");
+                        } else {
+                            s.layout_dirty = true;
+                        }
+                        ed_ui_invalidate();
+                    }
+                } else if (ed_hit(x, y, 140, 340, 200, 44)) {
                     s.page = FQ_DETAIL;
                     s.scroll = 0;
                     clamp_scroll();
@@ -1826,32 +2036,93 @@ static void fq_touch(int x, int y, int phase)
             }
             return;
         }
-        if (s.menu_open) {
+        if (s.sheet_open || s.sheet_p > 0) {
+            int sy = sheet_base_y();
+            if (phase == ED_TOUCH_DOWN) {
+                if (y >= sy && y <= ED_CONTENT_BOTTOM) {
+                    if (y >= sy + 190 && y <= sy + 232 && x >= 86 && x <= 356) {
+                        s.sheet_drag = true;
+                        int pct = 5 + (x - 96) * 95 / 244;
+                        set_reader_brightness(pct);
+                    }
+                } else {
+                    s.sheet_open = false;
+                    s.sheet_drag = false;
+                    ed_ui_invalidate();
+                }
+            } else if (phase == ED_TOUCH_MOVE) {
+                if (s.sheet_drag) {
+                    int pct = 5 + (x - 96) * 95 / 244;
+                    set_reader_brightness(pct);
+                }
+            } else if (phase == ED_TOUCH_UP) {
+                bool dragging = s.sheet_drag;
+                s.sheet_drag = false;
+                if (dragging) return;
+                if (y < sy || y > ED_CONTENT_BOTTOM) return;
+                if (y >= sy + 4 && y <= sy + 46 && x >= 414) {
+                    s.sheet_open = false;
+                    ed_ui_invalidate();
+                    return;
+                }
+                if (y >= sy + 52 && y <= sy + 96) {
+                    int idx = (s.font_px <= 16) ? 0 : (s.font_px <= 20 ? 1 : 2);
+                    if (x >= 84 && x <= 138) {
+                        change_font_size(idx - 1);
+                        return;
+                    }
+                    if (x >= 336 && x <= 390) {
+                        change_font_size(idx + 1);
+                        return;
+                    }
+                    if (x >= 144 && x <= 336) {
+                        int ni = (x - 148 + 45) / 90;
+                        if (ni < 0) ni = 0;
+                        if (ni > 2) ni = 2;
+                        change_font_size(ni);
+                        return;
+                    }
+                }
+                if (y >= sy + 104 && y <= sy + 174) {
+                    static const int centers[4] = {112, 200, 288, 376};
+                    for (int i = 0; i < 4; i++) {
+                        if (abs(x - centers[i]) <= 32) {
+                            set_reader_theme(i);
+                            return;
+                        }
+                    }
+                }
+                if (y >= sy + 190 && y <= sy + 232 && x >= 86 && x <= 356) {
+                    int pct = 5 + (x - 96) * 95 / 244;
+                    set_reader_brightness(pct);
+                }
+            }
+            return;
+        }
+        if (s.menu_open || s.menu_p > 0) {
             if (phase == ED_TOUCH_UP) {
                 if (y >= ED_CONTENT_Y && y < ED_CONTENT_Y + 58) {
-                    if (x < 60) {
+                    if (x < 64) {
                         s.menu_open = false;
                         save_progress();
-                        s.page = FQ_HOME;
-                        s.tab = TAB_SHELF;
+                        s.page = FQ_DETAIL;
                         s.scroll = 0;
                         clamp_scroll();
-                    } else if (x >= 396) {
+                    } else if (x >= 414) {
                         s.menu_open = false;
-                        s.catalog_from_reader = true;
-                        s.page = FQ_CATALOG;
-                        int ch_idx = s.chapter;
-                        s.scroll = ch_idx > 3 ? (ch_idx - 3) * 48 : 0;
-                        clamp_scroll();
+                        s.sheet_open = true;
+                        s.sheet_p = 0;
+                    } else {
+                        s.menu_open = false;
                     }
                     ed_ui_invalidate();
                     return;
                 }
-                int by = ED_CONTENT_BOTTOM - 70;
+                int by = ED_CONTENT_BOTTOM - 72;
                 if (y >= by) {
-                    int item = (x / 96);
+                    int item = x / 120;
                     if (item < 0) item = 0;
-                    if (item > 4) item = 4;
+                    if (item > 3) item = 3;
                     switch (item) {
                     case 0:
                         s.menu_open = false;
@@ -1861,21 +2132,14 @@ static void fq_touch(int x, int y, int phase)
                         clamp_scroll();
                         break;
                     case 1:
-                        s.theme = (s.theme + 1) % 3;
-                        ed_prefs_set_int("fq_theme", s.theme);
+                        toggle_night_theme();
                         break;
-                    case 2: {
-                        int idx = (s.font_px <= 16) ? 0 : (s.font_px <= 20 ? 1 : 2);
-                        static const int sizes[3] = {16, 20, 24};
-                        idx = (idx + 1) % 3;
-                        s.font_px = sizes[idx];
-                        ed_prefs_set_int("fq_font", s.font_px);
-                        s.layout_dirty = true;
-                        s.page_in_ch = 0;
+                    case 2:
+                    case 3:
+                        s.menu_open = false;
+                        s.sheet_open = true;
+                        s.sheet_p = 0;
                         break;
-                    }
-                    case 3: reader_prev_chapter(); break;
-                    case 4: reader_next_chapter(); break;
                     }
                     ed_ui_invalidate();
                     return;
@@ -1900,9 +2164,13 @@ static void fq_touch(int x, int y, int phase)
                 if (dx < 0) reader_next_page();
                 else reader_prev_page();
             } else if (abs(dx) < 14 && abs(dy) < 14) {
-                if (x < 150) reader_prev_page();
-                else if (x > 330) reader_next_page();
-                else {
+                if (s.next_w > 0 && ed_hit(x, y, s.next_x, s.next_y, s.next_w, s.next_h)) {
+                    reader_next_chapter();
+                } else if (x < 150) {
+                    reader_prev_page();
+                } else if (x > 330) {
+                    reader_next_page();
+                } else {
                     s.menu_open = true;
                     ed_ui_invalidate();
                 }
@@ -1928,6 +2196,7 @@ static void fq_touch(int x, int y, int phase)
             if (nt != s.tab) {
                 s.tab = nt;
                 s.scroll = 0;
+                if (nt == TAB_SHELF) ed_txt_scan();
                 stop_inertia();
                 clamp_scroll();
                 ed_ui_invalidate();
@@ -1976,13 +2245,10 @@ static void fq_touch(int x, int y, int phase)
         if (s.page == FQ_HOME && s.tab == TAB_SHELF) {
             if (sub_y >= 6 && sub_y < 90) {
                 char last_id[24] = {0};
-                int last_local = -1, last_ch = 0, last_pg = 0;
-                int kind = last_ref(last_id, &last_local, &last_ch, &last_pg);
-                if (kind == 1) {
+                int last_ch = 0, last_pg = 0;
+                if (last_ref(last_id, &last_ch, &last_pg)) {
                     open_online_reader(last_id, last_ch, last_pg);
-                } else if (kind == 0) {
-                    open_reader_saved(last_local);
-                } else {
+                } else if (ed_txt_count() == 0) {
                     s.tab = TAB_STORE;
                     s.scroll = 0;
                     clamp_scroll();
@@ -1998,17 +2264,18 @@ static void fq_touch(int x, int y, int phase)
                     if (x >= cx0 && x < cx0 + 104) col = c;
                 }
                 int idx = row * 3 + col;
-                int oc = ed_online_shelf_count();
                 int total = shelf_total();
+                int online_n = ed_online_shelf_count();
                 if (col >= 0 && idx >= 0 && idx < total) {
-                    if (idx < oc) {
+                    if (idx < online_n) {
                         const ed_online_book_t *b = ed_online_shelf_get(idx);
                         if (b) {
                             if (online_has_progress(b)) open_online_reader(b->id, b->last_chapter, b->last_page);
                             else open_online_detail(b->id);
                         }
                     } else {
-                        open_reader_saved(idx - oc);
+                        const ed_txt_book_t *lb = ed_txt_get(idx - online_n);
+                        if (lb) open_local_detail(lb->filename);
                     }
                 }
             }
@@ -2049,23 +2316,11 @@ static void fq_touch(int x, int y, int phase)
                 if (idx >= 0 && idx < rn) open_result(idx);
                 return;
             }
-            if (sub_y >= L.local_y) {
-                int idx = (sub_y - L.local_y) / 92;
-                if (idx >= 0 && idx < ed_books_count()) {
-                    s.online = false;
-                    s.book = idx;
-                    s.page = FQ_DETAIL;
-                    s.scroll = 0;
-                    clamp_scroll();
-                    ed_ui_invalidate();
-                }
-            }
         } else if (s.page == FQ_HOME && s.tab == TAB_MINE) {
             if (sub_y >= 178 && sub_y < 322) {
                 int row = (sub_y - 178) / 48;
                 if (row == 0) {
-                    s.theme = (s.theme + 1) % 3;
-                    ed_prefs_set_int("fq_theme", s.theme);
+                    set_reader_theme((s.theme + 1) % 4);
                     ed_ui_toast("阅读主题已切换");
                 } else if (row == 1) {
                     int idx = (s.font_px <= 16) ? 0 : (s.font_px <= 20 ? 1 : 2);
@@ -2077,13 +2332,6 @@ static void fq_touch(int x, int y, int phase)
                 } else if (row == 2) {
                     ed_prefs_set_int("fq_last_book", -1);
                     ed_prefs_set("fq_last_id", "");
-                    for (int i = 0; i < ed_books_count(); i++) {
-                        char k[32];
-                        snprintf(k, sizeof(k), "fq_ch_%d", i);
-                        ed_prefs_set_int(k, 0);
-                        snprintf(k, sizeof(k), "fq_page_%d", i);
-                        ed_prefs_set_int(k, 0);
-                    }
                     ed_online_shelf_clear_progress();
                     ed_ui_toast("已清除全部阅读进度");
                 }
@@ -2104,9 +2352,10 @@ static void fq_touch(int x, int y, int phase)
                             if (online_has_progress(b)) open_online_reader(b->id, b->last_chapter, b->last_page);
                             else open_online_reader(b->id, 0, 0);
                         }
-                    } else {
-                        if (local_has_progress(s.book)) open_reader_saved(s.book);
-                        else open_reader_at(s.book, 0, 0);
+                    } else if (ed_txt_selected()) {
+                        const char *fn = ed_txt_filename();
+                        bool hp = local_has_progress(fn);
+                        open_local_reader(fn, hp ? local_saved_chapter(fn) : 0, hp ? local_saved_page(fn) : 0);
                     }
                 }
                 return;
@@ -2125,42 +2374,42 @@ static void fq_touch(int x, int y, int phase)
                 }
             } else if (sub_y >= 396) {
                 int idx = (sub_y - 396) / 46;
-                const ed_book_t *bk = ed_books_get(s.book);
-                if (bk && idx >= 0 && idx < bk->chapter_count) {
-                    open_reader_at(s.book, idx, 0);
+                if (idx >= 0 && idx < ed_txt_chapter_count()) {
+                    open_local_reader(ed_txt_filename(), idx, 0);
                 }
             }
         } else if (s.page == FQ_CATALOG) {
-            if (s.online) {
-                int cc = ed_online_cat_count();
-                if (cc == 0) {
-                    if (!s.cat_loading) {
+            if (!s.online) {
+                if (sub_y >= 8) {
+                    int idx = (sub_y - 8) / 48;
+                    if (idx >= 0 && idx < ed_txt_chapter_count()) {
+                        open_local_reader(ed_txt_filename(), idx, 0);
+                    }
+                }
+                return;
+            }
+            int cc = ed_online_cat_count();
+            if (cc == 0) {
+                if (!s.cat_loading) {
+                    s.cat_loading = true;
+                    ed_ui_request_net(ED_NET_MORE, s.book_id, ed_online_cat_next_page());
+                    ed_ui_invalidate();
+                }
+                return;
+            }
+            if (sub_y >= 8) {
+                int idx = (sub_y - 8) / 48;
+                if (idx >= 0 && idx < cc) {
+                    open_online_reader(s.book_id, idx, 0);
+                    return;
+                }
+                if (ed_online_cat_has_more()) {
+                    int ly = 8 + cc * 48;
+                    if (sub_y >= ly && sub_y < ly + 50 && !s.cat_loading) {
                         s.cat_loading = true;
                         ed_ui_request_net(ED_NET_MORE, s.book_id, ed_online_cat_next_page());
                         ed_ui_invalidate();
                     }
-                    return;
-                }
-                if (sub_y >= 8) {
-                    int idx = (sub_y - 8) / 48;
-                    if (idx >= 0 && idx < cc) {
-                        open_online_reader(s.book_id, idx, 0);
-                        return;
-                    }
-                    if (ed_online_cat_has_more()) {
-                        int ly = 8 + cc * 48;
-                        if (sub_y >= ly && sub_y < ly + 50 && !s.cat_loading) {
-                            s.cat_loading = true;
-                            ed_ui_request_net(ED_NET_MORE, s.book_id, ed_online_cat_next_page());
-                            ed_ui_invalidate();
-                        }
-                    }
-                }
-            } else if (sub_y >= 8) {
-                int idx = (sub_y - 8) / 48;
-                const ed_book_t *bk = ed_books_get(s.book);
-                if (bk && idx >= 0 && idx < bk->chapter_count) {
-                    open_reader_at(s.book, idx, 0);
                 }
             }
         } else if (s.page == FQ_SEARCH) {
@@ -2227,7 +2476,7 @@ static void fanqie_tick(uint32_t dt)
         }
         anim = true;
     }
-    int mtarget = s.menu_open ? 100 : 0;
+    int mtarget = (s.menu_open && !s.sheet_open) ? 100 : 0;
     if (s.menu_p != mtarget) {
         int step = (int)(dt * 100 / 160);
         if (step < 4) step = 4;
@@ -2240,15 +2489,42 @@ static void fanqie_tick(uint32_t dt)
         }
         anim = true;
     }
-    if (s.page_slide != 0 && s.page_ms < 150) {
-        s.page_ms += dt;
-        if (s.page_ms >= 150) {
-            s.page_ms = 150;
-            s.page_slide = 0;
+    int starget = s.sheet_open ? 100 : 0;
+    if (s.sheet_p != starget) {
+        int step = (int)(dt * 100 / 160);
+        if (step < 4) step = 4;
+        if (s.sheet_p < starget) {
+            s.sheet_p += step;
+            if (s.sheet_p > starget) s.sheet_p = starget;
+        } else {
+            s.sheet_p -= step;
+            if (s.sheet_p < starget) s.sheet_p = starget;
         }
         anim = true;
     }
-    if (s.page == FQ_SEARCH && s.search_state == SEARCH_LOADING) anim = true;
+    if (s.page_slide != 0 && s.page_ms < FQ_PAGE_MS) {
+        if (!s.reader_loading) {
+            s.page_ms += dt;
+            if (s.page_ms >= FQ_PAGE_MS) {
+                s.page_ms = FQ_PAGE_MS;
+                s.page_slide = 0;
+            }
+        }
+        anim = true;
+    }
+    if (s.reader_loading || (s.page == FQ_SEARCH && s.search_state == SEARCH_LOADING)) anim = true;
+    if (s.page == FQ_HOME && s.tab == TAB_SHELF) {
+        s.shelf_scan_ms += dt;
+        if (s.shelf_scan_ms >= 1500) {
+            s.shelf_scan_ms = 0;
+            int before = shelf_total();
+            ed_txt_scan();
+            if (shelf_total() != before) {
+                clamp_scroll();
+                anim = true;
+            }
+        }
+    }
     if (!s.dragging && s.scroll_vel != 0) {
         s.vel_acc += (int)dt;
         while (s.vel_acc >= 16) {
@@ -2276,23 +2552,33 @@ static void fanqie_enter(const ed_app_t *app, const char *arg)
     s.font_px = ed_prefs_get_int("fq_font", 20);
     if (s.font_px != 16 && s.font_px != 20 && s.font_px != 24) s.font_px = 20;
     s.theme = ed_prefs_get_int("fq_theme", 0);
-    if (s.theme < 0 || s.theme > 2) s.theme = 0;
+    if (s.theme < 0 || s.theme > 3) s.theme = 0;
+    s.light_theme = ed_prefs_get_int("fq_light_theme", s.theme == 2 ? 0 : s.theme);
+    if (s.light_theme < 0 || s.light_theme > 3 || s.light_theme == 2) s.light_theme = 0;
+    s.brightness = ed_sys.get_brightness ? ed_sys.get_brightness() : 80;
+    if (s.brightness < 5) s.brightness = 5;
+    if (s.brightness > 100) s.brightness = 100;
     s.page = FQ_HOME;
     s.tab = TAB_SHELF;
     s.scroll = 0;
     s.menu_open = false;
     s.menu_p = 0;
+    s.sheet_open = false;
+    s.sheet_p = 0;
+    s.sheet_drag = false;
     s.tab_anim = 0;
     s.scroll_vel = 0;
     s.vel_acc = 0;
     s.anim_ms = 0;
     s.page_slide = 0;
-    s.page_ms = 150;
-    s.online = false;
-    s.book = 0;
+    s.page_ms = FQ_PAGE_MS;
+    s.online = true;
+    s.local_file[0] = 0;
+    s.shelf_scan_ms = 0;
     s.chapter = 0;
     s.page_in_ch = 0;
     s.layout_dirty = true;
+    ed_txt_scan();
     s.dragging = false;
     s.cat_loading = false;
     s.reader_loading = false;
@@ -2309,12 +2595,9 @@ static void fanqie_enter(const ed_app_t *app, const char *arg)
         s.scroll = 0;
     } else if (arg && strcmp(arg, "continue") == 0) {
         char last_id[24] = {0};
-        int last_local = -1, last_ch = 0, last_pg = 0;
-        int kind = last_ref(last_id, &last_local, &last_ch, &last_pg);
-        if (kind == 1) {
+        int last_ch = 0, last_pg = 0;
+        if (last_ref(last_id, &last_ch, &last_pg)) {
             open_online_reader(last_id, last_ch, last_pg);
-        } else if (kind == 0) {
-            open_reader_saved(last_local);
         } else {
             s.tab = TAB_STORE;
         }
@@ -2340,22 +2623,20 @@ static bool fanqie_back(void)
 {
     stop_inertia();
     if (s.page == FQ_READER) {
+        if (s.sheet_open) {
+            s.sheet_open = false;
+            ed_ui_invalidate();
+            return true;
+        }
         if (s.menu_open) {
             s.menu_open = false;
             ed_ui_invalidate();
             return true;
         }
         save_progress();
-        if (s.online) {
-            s.page = FQ_DETAIL;
-            s.scroll = 0;
-            clamp_scroll();
-        } else {
-            s.page = FQ_HOME;
-            s.tab = TAB_SHELF;
-            s.scroll = 0;
-            clamp_scroll();
-        }
+        s.page = FQ_DETAIL;
+        s.scroll = 0;
+        clamp_scroll();
         ed_ui_invalidate();
         return true;
     }
@@ -2376,7 +2657,7 @@ static bool fanqie_back(void)
     }
     if (s.page == FQ_DETAIL) {
         s.page = FQ_HOME;
-        if (s.online) s.tab = TAB_STORE;
+        s.tab = s.online ? TAB_STORE : TAB_SHELF;
         s.scroll = 0;
         clamp_scroll();
         ed_ui_invalidate();

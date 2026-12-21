@@ -1,14 +1,14 @@
 {
-    "idf.currentSetup": "C:/Espressif/frameworks/esp-idf-v5.5.4/",
+    "idf.currentSetup": "C:/esp/v6.2/esp-idf",
     "idf.openOcdConfigs": [
         "board/esp32s3-builtin.cfg"
     ],
     "idf.customExtraVars": {},
-    "clangd.path": "C:\\Espressif\\tools\\esp-clang\\esp-19.1.2_20250312\\esp-clang\\bin\\clangd.exe",
+    "clangd.path": "C:\\Espressif\\tools\\esp-clangd\\esp-21.1.3_20260408\\esp-clangd\\bin\\clangd.exe",
     "clangd.arguments": [
       "--background-index",
       "--query-driver=**",
-      "--compile-commands-dir=d:\\代码\\ESP-Android\\build"
+      "--compile-commands-dir=C:\\espdroid_build\\build"
     ],
     "idf.flashType": "UART",
     "idf.port": "COM10"

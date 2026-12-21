@@ -12,6 +12,13 @@
 #include <strings.h>
 #include <sys/stat.h>
 
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#endif
+#ifndef EXT_RAM_BSS_ATTR
+#define EXT_RAM_BSS_ATTR
+#endif
+
 #define M_HEADER_BOTTOM 90
 #define M_BG 0xF4F2EE
 #define M_TEXT 0x1C1B19
@@ -34,7 +41,7 @@ typedef struct {
     uint8_t icon_buf[ED_ICON_BYTES];
 } mgr_state_t;
 
-static mgr_state_t m;
+static EXT_RAM_BSS_ATTR mgr_state_t m;
 
 static const ed_font_t *mf16(void) { return ed_font_get(16); }
 static const ed_font_t *mf20(void) { return ed_font_get(20); }

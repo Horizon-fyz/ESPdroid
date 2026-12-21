@@ -8,11 +8,18 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#endif
+#ifndef EXT_RAM_BSS_ATTR
+#define EXT_RAM_BSS_ATTR
+#endif
+
 #define U_HEADER_BOTTOM (ED_CONTENT_Y + 58)
 #define U_BTN_Y 398
 #define U_BTN_H 40
 
-static uint8_t s_icon[ED_ICON_BYTES];
+static EXT_RAM_BSS_ATTR uint8_t s_icon[ED_ICON_BYTES];
 
 static void draw_unsupported(ed_canvas_t *cv)
 {

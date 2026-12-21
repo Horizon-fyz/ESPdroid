@@ -2,7 +2,7 @@ idf_component_register(
     SRCS
         "src/ed_gfx.c"
         "src/ed_prefs.c"
-        "src/ed_books.c"
+        "src/ed_txtbook.c"
         "src/ed_json.c"
         "src/ed_online.c"
         "src/ed_assets.c"
@@ -23,7 +23,6 @@ idf_component_register(
         "assets/font16.bin"
         "assets/font20.bin"
         "assets/font24.bin"
-        "assets/books.bin"
         "assets/ui_icons.bin"
         "assets/app_icons.bin"
 )

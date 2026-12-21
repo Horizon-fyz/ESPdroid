@@ -15,8 +15,6 @@ typedef struct {
     size_t font20_len;
     const uint8_t *font24;
     size_t font24_len;
-    const uint8_t *books;
-    size_t books_len;
     const uint8_t *icons;
     size_t icons_len;
     const uint8_t *appicons;

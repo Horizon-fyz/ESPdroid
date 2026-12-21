@@ -283,6 +283,22 @@ static void write_demo_cfg(void)
     mkdir("host_data/apps");
     mkdir("host_data/upload");
     mkdir("host_data/books");
+    FILE *bf = fopen("host_data/books/local_demo.txt", "wb");
+    if (bf) {
+        fputs("\xEF\xBB\xBF本地示例\n"
+              "作者：测试作者\n"
+              "简介：\n"
+              "　　这是一本用于验证本地 TXT 上传、自动分章和离线阅读的示例书。\n\n"
+              "第一章 开始\n"
+              "　　第一段文字，用来检查本地书籍在番茄风格阅读器中的排版与翻页。\n"
+              "　　第二段文字，继续测试章节标题、阅读进度和主题切换。\n\n"
+              "第二章 继续\n"
+              "　　这是第二章的正文，本地文件被自动识别为章节，可以在目录中跳转。\n"
+              "　　离线状态下也可以正常阅读，并保存阅读位置。\n\n"
+              "第三章 结尾\n"
+              "　　最后一章，用来检查章节末的下一章按钮和阅读结束提示。\n", bf);
+        fclose(bf);
+    }
     FILE *f = fopen("host_data/apps/com.example.demo.cfg", "wb");
     if (f) {
         fprintf(f, "package=com.example.demo\n");
@@ -348,7 +364,7 @@ int main(int argc, char **argv)
 
     write_demo_cfg();
 
-    size_t l16 = 0, l20 = 0, l24 = 0, lb = 0, li = 0, la = 0;
+    size_t l16 = 0, l20 = 0, l24 = 0, li = 0, la = 0;
     ed_assets_t assets = {0};
     assets.font16 = load_file(asset_dir, "font16.bin", &l16);
     assets.font16_len = l16;
@@ -356,8 +372,6 @@ int main(int argc, char **argv)
     assets.font20_len = l20;
     assets.font24 = load_file(asset_dir, "font24.bin", &l24);
     assets.font24_len = l24;
-    assets.books = load_file(asset_dir, "books.bin", &lb);
-    assets.books_len = lb;
     assets.icons = load_file(asset_dir, "ui_icons.bin", &li);
     assets.icons_len = li;
     assets.appicons = load_file(asset_dir, "app_icons.bin", &la);
@@ -452,31 +466,13 @@ int main(int argc, char **argv)
     /* fanqie */
     ed_ui_launch("fanqie", ed_apps_find("com.dragon.read"), NULL);
     shot("03_fq_shelf");
-    tap(112, 260); /* open 西游记 */
-    shot("04_fq_reader");
-    tap(240, 240); /* toggle menu */
-    shot("05_fq_reader_menu");
-    tap(144, 400); /* theme: sepia */
-    shot("06_fq_reader_sepia");
-    tap(144, 400); /* theme: night */
-    shot("07_fq_reader_night");
-    tap(144, 400); /* theme: day */
-    tap(48, 400);  /* catalog from menu */
-    shot("08_fq_catalog");
-    tap(240, 300); /* open chapter 6 */
-    shot("09_fq_reader_ch");
-    ed_ui_key_back(); /* back to shelf? reader->home */
-    tap(240, 410); /* store tab */
-    shot("10_fq_store");
-    tap(200, 370); /* local first book detail */
-    shot("11_fq_detail");
-    tap(100, 420); /* catalog */
-    tap(30, 50);   /* back to detail */
-    tap(352, 420); /* start reading */
-    shot("12_fq_reader_detail");
-    ed_ui_key_back(); /* home */
-    tap(400, 410); /* mine tab */
-    shot("13_fq_mine");
+    /* local TXT book flow */
+    tap(112, 280);
+    shot("39_fq_local_detail");
+    tap(352, 408);
+    shot("40_fq_local_reader");
+    ed_ui_key_back();
+    ed_ui_key_back();
 
     /* online book store scenes */
     ed_ui_home();
@@ -498,6 +494,49 @@ int main(int argc, char **argv)
     shot("25_fq_reader_menu_online");
     tap(48, 400); /* catalog */
     shot("26_fq_catalog_online");
+
+    /* Fanqie-style reader controls: menu, settings sheet, themes, font */
+    ed_ui_key_back(); /* catalog -> reader */
+    tick_ms(220);
+    shot("04_fq_reader");
+    tap(240, 240); /* open reader menu */
+    tick_ms(200);
+    shot("05_fq_reader_menu");
+    tap(446, 54); /* top-right settings gear */
+    tick_ms(220);
+    shot("06_fq_reader_settings");
+    tap(200, 198 + 126); /* eye-care theme */
+    tick_ms(180);
+    shot("07_fq_reader_eye");
+    tap(288, 198 + 126); /* night theme */
+    tick_ms(180);
+    shot("08_fq_reader_night_sheet");
+    tap(376, 198 + 126); /* parchment theme */
+    tick_ms(180);
+    shot("09_fq_reader_paper");
+    tap(363, 198 + 74); /* font large */
+    tick_ms(220);
+    shot("10_fq_reader_font_large");
+    tap(446, 198 + 25); /* close sheet */
+    tick_ms(220);
+    tap(240, 240); /* open menu */
+    tick_ms(180);
+    tap(180, 406); /* night toggle */
+    tick_ms(180);
+    tap(240, 240); /* close menu */
+    tick_ms(180);
+    shot("11_fq_reader_night");
+    tap(240, 240);
+    tick_ms(160);
+    tap(180, 406); /* back to day */
+    tick_ms(160);
+    tap(48, 406); /* catalog */
+    tick_ms(200);
+    tap(240, 220); /* open chapter 2 from catalog */
+    pump_net();
+    shot("12_fq_reader_chapter");
+    ed_ui_key_back(); /* chapter -> catalog */
+    ed_ui_key_back(); /* catalog -> reader */
     ed_ui_home();
 
     /* manager */

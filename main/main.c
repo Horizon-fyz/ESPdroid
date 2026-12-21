@@ -6,7 +6,9 @@
 #include <time.h>
 
 #include "bsp/esp_mosaico.h"
+#include "bsp/mosaico_boot_handoff.h"
 #include "driver/gpio.h"
+#include "driver/spi_master.h"
 #include "ed_apps.h"
 #include "ed_assets.h"
 #include "ed_hw.h"
@@ -14,7 +16,10 @@
 #include "ed_sys.h"
 #include "ed_ui.h"
 #include "ed_wifi.h"
+#include "esp_check.h"
 #include "esp_heap_caps.h"
+#include "esp_iris.h"
+#include "esp_lcd_co5300.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -27,11 +32,11 @@ static const char *TAG = "espdroid";
 extern const uint8_t _binary_font16_bin_start[], _binary_font16_bin_end[];
 extern const uint8_t _binary_font20_bin_start[], _binary_font20_bin_end[];
 extern const uint8_t _binary_font24_bin_start[], _binary_font24_bin_end[];
-extern const uint8_t _binary_books_bin_start[], _binary_books_bin_end[];
 extern const uint8_t _binary_ui_icons_bin_start[], _binary_ui_icons_bin_end[];
 extern const uint8_t _binary_app_icons_bin_start[], _binary_app_icons_bin_end[];
 
 static esp_lcd_panel_handle_t s_panel;
+static esp_lcd_panel_io_handle_t s_panel_io;
 static esp_lcd_touch_handle_t s_touch;
 static uint16_t *s_fb;
 static uint16_t *s_flush_buf;
@@ -43,6 +48,108 @@ static bool IRAM_ATTR flush_done_cb(esp_lcd_panel_io_handle_t io, esp_lcd_panel_
     BaseType_t woken = pdFALSE;
     if (s_flush_sem) xSemaphoreGiveFromISR(s_flush_sem, &woken);
     return woken == pdTRUE;
+}
+
+#define LCD_FULL_FRAME_BYTES (BSP_LCD_H_RES * BSP_LCD_V_RES * BSP_LCD_BITS_PER_PIXEL / 8)
+
+static const co5300_lcd_init_cmd_t s_lcd_vendor_init[] = {
+    {0x11, NULL, 0, 600},
+    {0xFE, (uint8_t[]){0x20}, 1, 0},
+    {0x19, (uint8_t[]){0x10}, 1, 0},
+    {0x1C, (uint8_t[]){0xA0}, 1, 0},
+    {0xFE, (uint8_t[]){0x00}, 1, 0},
+    {0xC4, (uint8_t[]){0x80}, 1, 0},
+    {0x3A, (uint8_t[]){0x55}, 1, 0},
+    {0x53, (uint8_t[]){0x20}, 1, 0},
+    {0x51, (uint8_t[]){0xFF}, 1, 0},
+    {0x63, (uint8_t[]){0xFF}, 1, 0},
+    {0x2A, (uint8_t[]){0x00, 0x00, 0x01, 0xDF}, 4, 0},
+    {0x2B, (uint8_t[]){0x00, 0x00, 0x01, 0xDF}, 4, 0},
+    {0x29, NULL, 0, 600},
+};
+
+static const co5300_lcd_init_cmd_t s_lcd_handoff_init[] = {
+    {0xFE, (uint8_t[]){0x20}, 1, 0},
+    {0x19, (uint8_t[]){0x10}, 1, 0},
+    {0x1C, (uint8_t[]){0xA0}, 1, 0},
+    {0xFE, (uint8_t[]){0x00}, 1, 0},
+    {0xC4, (uint8_t[]){0x80}, 1, 0},
+    {0x3A, (uint8_t[]){0x55}, 1, 0},
+    {0x53, (uint8_t[]){0x20}, 1, 0},
+    {0x63, (uint8_t[]){0xFF}, 1, 0},
+    {0x2A, (uint8_t[]){0x00, 0x00, 0x01, 0xDF}, 4, 0},
+    {0x2B, (uint8_t[]){0x00, 0x00, 0x01, 0xDF}, 4, 0},
+};
+
+static esp_err_t app_display_init(void)
+{
+    const bool boot_panel_ready = mosaico_boot_handoff_consume();
+    ESP_RETURN_ON_ERROR(bsp_power_set_vcc_3v3(true), TAG, "enable VCC_3V3 rail failed");
+    bsp_board_variant_t variant;
+    ESP_RETURN_ON_ERROR(bsp_board_variant_get(&variant), TAG, "get board variant failed");
+    const bool v1_0 = variant == BSP_BOARD_VARIANT_V1_0;
+    const gpio_num_t lcd_scl = v1_0 ? BSP_LCD_SCL_V1_0 : BSP_LCD_SCL_V1_2;
+    const gpio_num_t lcd_rst = v1_0 ? BSP_LCD_RST_V1_0 : BSP_LCD_RST_V1_2;
+
+    /* Allow the whole 480x480 RGB565 frame in one DMA transaction so the panel
+     * is updated in one continuous burst instead of visible 8-line strips. */
+    const spi_bus_config_t bus_config = CO5300_PANEL_BUS_QSPI_CONFIG(
+        lcd_scl, BSP_LCD_DATA0, BSP_LCD_DATA1, BSP_LCD_DATA2, BSP_LCD_DATA3,
+        LCD_FULL_FRAME_BYTES);
+    ESP_RETURN_ON_ERROR(spi_bus_initialize(BSP_LCD_SPI_HOST, &bus_config, SPI_DMA_CH_AUTO), TAG,
+                        "initialize CO5300 QSPI bus failed");
+
+    const gpio_num_t drive_pins[] = {
+        lcd_scl, BSP_LCD_DATA0, BSP_LCD_DATA1, BSP_LCD_DATA2, BSP_LCD_DATA3,
+    };
+    for (size_t i = 0; i < sizeof(drive_pins) / sizeof(drive_pins[0]); ++i) {
+        ESP_RETURN_ON_ERROR(gpio_set_drive_capability(drive_pins[i], (gpio_drive_cap_t)CONFIG_BSP_LCD_QSPI_DRIVE_CAP),
+                            TAG, "set QSPI GPIO%d drive capability failed", (int)drive_pins[i]);
+    }
+
+    esp_lcd_panel_io_spi_config_t io_config = CO5300_PANEL_IO_QSPI_CONFIG(BSP_LCD_CS, NULL, NULL);
+    io_config.flags.psram_dma_direct = true;
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)BSP_LCD_SPI_HOST, &io_config, &s_panel_io),
+                        TAG, "create CO5300 panel IO failed");
+
+    co5300_vendor_config_t vendor_config = {
+        .init_cmds = (co5300_lcd_init_cmd_t *)(boot_panel_ready ? s_lcd_handoff_init : s_lcd_vendor_init),
+        .init_cmds_size = boot_panel_ready
+            ? sizeof(s_lcd_handoff_init) / sizeof(s_lcd_handoff_init[0])
+            : sizeof(s_lcd_vendor_init) / sizeof(s_lcd_vendor_init[0]),
+        .flags.use_qspi_interface = true,
+    };
+    const esp_lcd_panel_dev_config_t panel_config = {
+        .reset_gpio_num = lcd_rst,
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = BSP_LCD_BITS_PER_PIXEL,
+        .vendor_config = &vendor_config,
+    };
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_co5300(s_panel_io, &panel_config, &s_panel), TAG,
+                        "create CO5300 panel failed");
+    if (!boot_panel_ready) {
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(s_panel), TAG, "reset CO5300 failed");
+    }
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "initialize CO5300 failed");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_set_gap(s_panel, BSP_LCD_X_GAP, BSP_LCD_Y_GAP), TAG,
+                        "set CO5300 gap failed");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_swap_xy(s_panel, BSP_LCD_BASE_SWAP_XY), TAG, "set swap failed");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_mirror(s_panel, BSP_LCD_BASE_MIRROR_X, BSP_LCD_BASE_MIRROR_Y), TAG,
+                        "set mirror failed");
+    if (!boot_panel_ready) {
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, true), TAG, "turn on CO5300 failed");
+    }
+    ESP_LOGI(TAG, "CO5300 ready: 480x480, single-transaction flush %d bytes%s",
+             LCD_FULL_FRAME_BYTES, boot_panel_ready ? " (boot splash adopted)" : "");
+    return ESP_OK;
+}
+
+static void app_brightness_set(int pct)
+{
+    if (!s_panel) return;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    esp_lcd_panel_co5300_set_brightness(s_panel, (uint8_t)pct);
 }
 
 static void panel_flush(void)
@@ -93,7 +200,7 @@ static void cb_get_date(char *buf, int bufsz)
 
 static void cb_set_brightness(int pct)
 {
-    bsp_display_brightness_set(pct);
+    app_brightness_set(pct);
 }
 
 static int cb_get_brightness(void)
@@ -382,6 +489,7 @@ static void setup_sys(void)
 void app_main(void)
 {
     ESP_LOGI(TAG, "ESP-Droid booting on ESP-Mosaico (ESP32-S31)");
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_iris_boot_probe());
     init_clock_from_build();
     esp_log_level_set("esp_wifi", ESP_LOG_WARN);
     esp_log_level_set("wifi", ESP_LOG_WARN);
@@ -396,9 +504,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(bsp_power_init());
 
-    bsp_display_config_t dcfg = BSP_DISPLAY_DEFAULT_CONFIG();
-    dcfg.rotation = BSP_DISPLAY_ROTATE_0;
-    esp_err_t err = bsp_display_new(&dcfg, &s_panel);
+    esp_err_t err = app_display_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "display init failed: %s", esp_err_to_name(err));
         return;
@@ -409,14 +515,15 @@ void app_main(void)
         s_touch = NULL;
     }
     s_flush_sem = xSemaphoreCreateBinary();
-    esp_lcd_panel_io_handle_t panel_io = bsp_display_get_panel_io();
-    if (panel_io && s_flush_sem) {
+    if (s_panel_io && s_flush_sem) {
         esp_lcd_panel_io_callbacks_t cbs = {.on_color_trans_done = flush_done_cb};
-        esp_lcd_panel_io_register_event_callbacks(panel_io, &cbs, NULL);
+        esp_lcd_panel_io_register_event_callbacks(s_panel_io, &cbs, NULL);
     }
 
     s_fb = (uint16_t *)heap_caps_malloc(ED_SCREEN_W * ED_SCREEN_H * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_flush_buf = (uint16_t *)heap_caps_malloc(ED_SCREEN_W * ED_SCREEN_H * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* SPI DMA requires cache-line alignment for PSRAM source buffers. */
+    s_flush_buf = (uint16_t *)heap_caps_aligned_alloc(64, ED_SCREEN_W * ED_SCREEN_H * sizeof(uint16_t),
+                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_fb || !s_flush_buf) {
         ESP_LOGE(TAG, "framebuffer allocation failed");
         return;
@@ -431,8 +538,6 @@ void app_main(void)
         .font20_len = (size_t)(_binary_font20_bin_end - _binary_font20_bin_start),
         .font24 = _binary_font24_bin_start,
         .font24_len = (size_t)(_binary_font24_bin_end - _binary_font24_bin_start),
-        .books = _binary_books_bin_start,
-        .books_len = (size_t)(_binary_books_bin_end - _binary_books_bin_start),
         .icons = _binary_ui_icons_bin_start,
         .icons_len = (size_t)(_binary_ui_icons_bin_end - _binary_ui_icons_bin_start),
         .appicons = _binary_app_icons_bin_start,
@@ -444,7 +549,7 @@ void app_main(void)
     int bright = ed_prefs_get_int("brightness", 80);
     if (bright < 5) bright = 5;
     if (bright >100) bright = 100;
-    bsp_display_brightness_set(bright);
+    app_brightness_set(bright);
 
     boot_show(22, "正在初始化显示与触摸…");
 
@@ -453,6 +558,7 @@ void app_main(void)
         mkdir(ed_sys.apps_dir, 0755);
         mkdir(ed_sys.upload_dir, 0755);
         mkdir(ed_sys.books_dir, 0755);
+        ESP_LOGI(TAG, "local TXT book directory ready: %s", ed_sys.books_dir);
     } else {
         ESP_LOGE(TAG, "storage unavailable, running in read-only mode");
     }
@@ -460,6 +566,10 @@ void app_main(void)
     ed_path_join(pref_path, sizeof(pref_path), ed_sys.data_dir, "prefs.txt");
     ed_prefs_init(pref_path);
     ed_online_init();
+    ESP_LOGI(TAG, "heap before wifi: internal free=%u largest=%u, psram free=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     ed_wifi_boot();
     boot_show(56, "正在初始化音频与传感器…");
     ed_hw_init();
@@ -473,6 +583,10 @@ void app_main(void)
     boot_show(100, "准备就绪");
     vTaskDelay(pdMS_TO_TICKS(220));
     ed_ui_invalidate();
+    esp_err_t iris_err = esp_iris_start();
+    if (iris_err != ESP_OK) {
+        ESP_LOGW(TAG, "ESP-Iris start failed: %s", esp_err_to_name(iris_err));
+    }
 
     TickType_t last = xTaskGetTickCount();
     while (1) {

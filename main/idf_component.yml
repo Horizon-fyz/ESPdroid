@@ -3,6 +3,8 @@ version: "0.1.0"
 dependencies:
   idf: ">=6.2"
 
+  espressif/esp_iris: "^0.2.0"
+
   esp-mosaico-bsp:
     git: https://github.com/esp-mosaico/esp-mosaico-bsp.git
     version: "aafebfd503b1701584b6e42fae396e9ff551f697"

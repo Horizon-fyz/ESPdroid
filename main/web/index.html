@@ -89,14 +89,14 @@
   </div>
 
   <div class="card">
-    <h2>上传 APK <span>支持拖拽 / 点击选择</span></h2>
+    <h2>上传 APK / TXT 小说 <span>支持拖拽 / 点击选择</span></h2>
     <div class="drop" id="drop">
-      <div class="big">选择或拖入 APK 文件</div>
-      <div class="sub">例如：番茄免费小说 apk（可分批上传，设备端解析安装）</div>
+      <div class="big">选择或拖入 APK 或 TXT 文件</div>
+      <div class="sub">APK：设备端解析安装；TXT：自动分章，加入番茄小说书架离线阅读（UTF-8）</div>
       <div class="bar" id="bar"><i id="barFill"></i></div>
       <div class="status" id="status"></div>
     </div>
-    <input type="file" id="file" accept=".apk,application/vnd.android.package-archive" multiple>
+    <input type="file" id="file" accept=".apk,.txt,application/vnd.android.package-archive,text/plain" multiple>
   </div>
 
   <div class="card">
@@ -111,6 +111,7 @@
 
   <div class="tip">
     安装流程：上传 APK → 点击「安装」→ 设备屏幕显示解析进度与结果。<br>
+    本地小说：上传 UTF-8 编码的 TXT（文件名如「书名 作者：作者名.txt」）→ 打开设备「番茄免费小说 → 书架」即可离线阅读。<br>
     在线书城：先连接家庭 Wi-Fi，再到设备「番茄免费小说 → 书城」使用热门关键词，或在这里快速搜索。<br>
     提示：离开设备「无线传输」页面后热点会自动关闭，家庭 Wi-Fi 会保持连接。
   </div>
@@ -179,13 +180,14 @@ async function handleFiles(list) {
   const files = Array.from(list);
   if (!files.length) return;
   for (const f of files) {
-    if (!/\.apk$/i.test(f.name)) { setStatus('仅支持上传 .apk 文件', '#e5484d'); continue; }
+    const isTxt = /\.txt$/i.test(f.name);
+    if (!/\.(apk|txt)$/i.test(f.name)) { setStatus('仅支持上传 .apk 或 .txt 文件', '#e5484d'); continue; }
     uploading = true;
     setStatus(`准备上传 ${f.name}…`);
     const ok = await uploadOne(f);
     uploading = false;
     bar.style.display = 'none'; barFill.style.width = '0';
-    if (ok) setStatus(`${f.name} 上传完成，请点击「安装」`, '#16a34a');
+    if (ok) setStatus(isTxt ? `${f.name} 上传完成，请打开设备「番茄免费小说 → 书架」离线阅读` : `${f.name} 上传完成，请点击「安装」`, '#16a34a');
     else setStatus(`${f.name} 上传失败，请重试`, '#e5484d');
     refresh();
   }

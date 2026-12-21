@@ -2,13 +2,19 @@
 
 #include "ed_apk.h"
 #include "ed_apps.h"
-#include "ed_books.h"
 #include "ed_online.h"
 #include "ed_sys.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#endif
+#ifndef EXT_RAM_BSS_ATTR
+#define EXT_RAM_BSS_ATTR
+#endif
 
 #define LAUNCHER_MAX 8
 
@@ -31,7 +37,7 @@ typedef struct {
     uint32_t ctop, cbot;
 } cont_info_t;
 
-static launcher_item_t s_items[LAUNCHER_MAX];
+static EXT_RAM_BSS_ATTR launcher_item_t s_items[LAUNCHER_MAX];
 static int s_count;
 static int s_pressed = -1; /* 0..count-1 items, 100 = continue widget */
 static int s_down_x, s_down_y;
@@ -88,26 +94,7 @@ static void get_continue_info(cont_info_t *c)
         c->pct = (ch + 1) * 100 / total;
         ed_online_colors(b->id, &c->ctop, &c->cbot);
         c->valid = true;
-        return;
     }
-    int lbk = -1;
-    if (ref[0] == 'l' && ref[1] == ':') lbk = atoi(ref + 2);
-    else lbk = ed_prefs_get_int("fq_last_book", -1);
-    if (lbk < 0 || lbk >= ed_books_count()) return;
-    const ed_book_t *bk = ed_books_get(lbk);
-    if (!bk) return;
-    char key[32];
-    snprintf(key, sizeof(key), "fq_ch_%d", lbk);
-    int ch = ed_prefs_get_int(key, 0);
-    if (ch < 0) ch = 0;
-    if (bk->chapter_count > 0 && ch >= bk->chapter_count) ch = bk->chapter_count - 1;
-    snprintf(c->title, sizeof(c->title), "%s", bk->title);
-    snprintf(c->sub, sizeof(c->sub), "第 %d 回", ch + 1);
-    int total = bk->chapter_count > 0 ? bk->chapter_count : 1;
-    c->pct = (ch + 1) * 100 / total;
-    c->ctop = bk->color_top;
-    c->cbot = bk->color_bottom;
-    c->valid = true;
 }
 
 void ed_ui_launcher_refresh(void)

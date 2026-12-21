@@ -23,6 +23,9 @@ EXTRA_CHARS = (
     "①②③④⑤⑥⑦⑧⑨⑩"
     "，。！？、；：（）《》【】「」『』〔〕"
     "　"
+    # Rare hanzi / kaomoji used by uploaded local TXT novels
+    "瘆瞭祂窸菈蹚祇窣箓"
+    "´ŏˊˋˍ˘̖̀́́֊૮๑๓აᔦᔨᗜᯅ₍₎∀≖⊂╯╰◜◝♡❍⩊⸝꒳︿﹏ﻬ｡･ﾉﾞ"
 )
 
 
@@ -140,12 +143,7 @@ def render_preview(size, data, out_path, text="番茄免费小说 灵根育孕�
 
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
-    book_chars = ""
-    book_txt = os.path.join(OUT_DIR, "book_chars.txt")
-    if os.path.exists(book_txt):
-        with open(book_txt, "r", encoding="utf-8") as f:
-            book_chars = f.read()
-    chars = collect_charset(book_chars)
+    chars = collect_charset()
     print(f"charset: {len(chars)} chars")
     preview_dir = os.path.join(os.environ.get("TEMP", "."), "espdroid_previews")
     os.makedirs(preview_dir, exist_ok=True)
