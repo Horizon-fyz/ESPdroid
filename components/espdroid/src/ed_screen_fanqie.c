@@ -392,6 +392,12 @@ static void layout_build(void)
                 continue;
             }
             if (para_start) {
+                /* 原文自带的全角/半角行首空白与排版缩进重复，先统一去掉，只用固定的两字缩进 */
+                if (cp == ' ' || cp == '\t' || cp == 0x3000 || cp == 0x00A0) {
+                    i += nb;
+                    line_start = (uint32_t)i;
+                    continue;
+                }
                 indent = char_w * 2;
                 line_w = indent;
                 para_start = false;
