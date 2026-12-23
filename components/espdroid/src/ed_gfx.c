@@ -50,26 +50,69 @@ static inline uint32_t unpack_b(uint16_t c) { return (c & 0x1F) * 255 / 31; }
 
 static inline uint16_t blend_px(uint16_t dst, int r, int g, int b, int a)
 {
-    if (a >= 255) {
-        return pack_rgb(r, g, b);
+    if (a >= 255) return pack_rgb(r, g, b);
+    if (a <= 0) return dst;
+    uint32_t inv = (uint32_t)(255 - a);
+    uint32_t dr = unpack_r(dst), dg = unpack_g(dst), db = unpack_b(dst);
+    uint32_t nr = (dr * inv + (uint32_t)r * (uint32_t)a) / 255U;
+    uint32_t ng = (dg * inv + (uint32_t)g * (uint32_t)a) / 255U;
+    uint32_t nb = (db * inv + (uint32_t)b * (uint32_t)a) / 255U;
+    return pack_rgb((int)nr, (int)ng, (int)nb);
+}
+
+/* 快速 RGB565 alpha 混合：直接按 5/6/5 通道运算，避免每像素整除 255 和 8bit 往返转换 */
+static inline ed_color_t blend565(ed_color_t dst, ed_color_t src, uint32_t a)
+{
+    if (a >= 255) return src;
+    if (a == 0) return dst;
+    uint32_t inv = 256U - a;
+    uint32_t dr = dst >> 11, sr = src >> 11;
+    uint32_t dg = (dst >> 5) & 0x3FU, sg = (src >> 5) & 0x3FU;
+    uint32_t db = dst & 0x1FU, sb = src & 0x1FU;
+    uint32_t r = (dr * inv + sr * a + 128U) >> 8;
+    uint32_t g = (dg * inv + sg * a + 128U) >> 8;
+    uint32_t b = (db * inv + sb * a + 128U) >> 8;
+    return (ed_color_t)((r << 11) | (g << 5) | b);
+}
+
+static inline void fill_row_fast(uint16_t *row, int count, ed_color_t color)
+{
+    if (count <= 0) return;
+    if ((uintptr_t)row & 2U) {
+        *row++ = color;
+        count--;
     }
-    if (a <= 0) {
-        return dst;
+    uint32_t c2 = (uint32_t)color | ((uint32_t)color << 16);
+    uint32_t *p = (uint32_t *)row;
+    int pairs = count >> 1;
+    while (pairs-- > 0) *p++ = c2;
+    if (count & 1) row[count - 1] = color;
+}
+
+static inline void blend_row_fast(uint16_t *row, int count, ed_color_t color, uint32_t alpha)
+{
+    if (alpha >= 255) {
+        fill_row_fast(row, count, color);
+        return;
     }
-    int dr = (int)unpack_r(dst), dg = (int)unpack_g(dst), db = (int)unpack_b(dst);
-    int inv = 255 - a;
-    int nr = (dr * inv + r * a) / 255;
-    int ng = (dg * inv + g * a) / 255;
-    int nb = (db * inv + b * a) / 255;
-    return pack_rgb(nr, ng, nb);
+    for (int i = 0; i < count; i++) row[i] = blend565(row[i], color, alpha);
 }
 
 void ed_fill(ed_canvas_t *cv, ed_color_t color)
 {
     int total = cv->w * cv->h;
-    for (int i = 0; i < total; i++) {
-        cv->fb[i] = color;
+    if (total <= 0) return;
+    uint16_t *fb = cv->fb;
+    int done = 0;
+    if (((uintptr_t)fb & 7U) == 0 && total >= 4) {
+        uint32_t c2 = (uint32_t)color | ((uint32_t)color << 16);
+        uint64_t c4 = (uint64_t)c2 | ((uint64_t)c2 << 32);
+        uint64_t *p = (uint64_t *)fb;
+        int quads = total >> 2;
+        while (quads-- > 0) *p++ = c4;
+        done = (total >> 2) << 2;
     }
+    if (done < total) fill_row_fast(fb + done, total - done, color);
 }
 
 void ed_fill_rect(ed_canvas_t *cv, int x, int y, int w, int h, ed_color_t color)
@@ -79,29 +122,49 @@ void ed_fill_rect(ed_canvas_t *cv, int x, int y, int w, int h, ed_color_t color)
     int x1 = x + w > cv->cx + cv->cw ? cv->cx + cv->cw : x + w;
     int y1 = y + h > cv->cy + cv->ch ? cv->cy + cv->ch : y + h;
     if (x0 >= x1 || y0 >= y1) return;
+    int count = x1 - x0;
     for (int yy = y0; yy < y1; yy++) {
-        uint16_t *row = cv->fb + yy * cv->w + x0;
-        for (int xx = x0; xx < x1; xx++) {
-            *row++ = color;
-        }
+        fill_row_fast(cv->fb + yy * cv->w + x0, count, color);
     }
 }
 
 void ed_fill_rect_a(ed_canvas_t *cv, int x, int y, int w, int h, ed_color_t color, uint8_t alpha)
 {
     if (alpha == 0) return;
-    int r = unpack_r(color), g = unpack_g(color), b = unpack_b(color);
+    if (alpha >= 255) {
+        ed_fill_rect(cv, x, y, w, h, color);
+        return;
+    }
     int x0 = x < cv->cx ? cv->cx : x;
     int y0 = y < cv->cy ? cv->cy : y;
     int x1 = x + w > cv->cx + cv->cw ? cv->cx + cv->cw : x + w;
     int y1 = y + h > cv->cy + cv->ch ? cv->cy + cv->ch : y + h;
     if (x0 >= x1 || y0 >= y1) return;
-    for (int yy = y0; yy < y1; yy++) {
-        uint16_t *row = cv->fb + yy * cv->w + x0;
-        for (int xx = x0; xx < x1; xx++) {
-            *row = blend_px(*row, r, g, b, alpha);
-            row++;
+    int count = x1 - x0;
+    int area = count * (y1 - y0);
+    if (area >= 4096) {
+        /* 大块半透明填充（转场遮罩/底部渐变）用 32+64+32 通道查表，避免逐像素乘法 */
+        uint32_t a = alpha, inv = 256U - a;
+        uint32_t sr = color >> 11, sg = (color >> 5) & 63U, sb = color & 31U;
+        uint16_t lr[32], lg[64], lb[32];
+        for (uint32_t d = 0; d < 32; d++) {
+            lr[d] = (uint16_t)((((d * inv + sr * a + 128U) >> 8) & 31U) << 11);
+            lb[d] = (uint16_t)(((d * inv + sb * a + 128U) >> 8) & 31U);
         }
+        for (uint32_t d = 0; d < 64; d++) {
+            lg[d] = (uint16_t)((((d * inv + sg * a + 128U) >> 8) & 63U) << 5);
+        }
+        for (int yy = y0; yy < y1; yy++) {
+            uint16_t *row = cv->fb + yy * cv->w + x0;
+            for (int i = 0; i < count; i++) {
+                uint16_t d = row[i];
+                row[i] = (uint16_t)(lr[d >> 11] | lg[(d >> 5) & 63] | lb[d & 31]);
+            }
+        }
+        return;
+    }
+    for (int yy = y0; yy < y1; yy++) {
+        blend_row_fast(cv->fb + yy * cv->w + x0, count, color, alpha);
     }
 }
 
@@ -128,27 +191,40 @@ void ed_fill_round_rect_a(ed_canvas_t *cv, int x, int y, int w, int h, int r, ed
     if (w <= 0 || h <= 0 || alpha == 0) return;
     if (r > w / 2) r = w / 2;
     if (r > h / 2) r = h / 2;
-    int sr = unpack_r(color), sg = unpack_g(color), sb = unpack_b(color);
     int x0 = x < cv->cx ? cv->cx : x;
     int y0 = y < cv->cy ? cv->cy : y;
     int x1 = x + w > cv->cx + cv->cw ? cv->cx + cv->cw : x + w;
     int y1 = y + h > cv->cy + cv->ch ? cv->cy + cv->ch : y + h;
     if (x0 >= x1 || y0 >= y1) return;
-    for (int py = y0; py < y1; py++) {
-        uint16_t *row = cv->fb + py * cv->w;
-        bool mid_row = (py >= y + r && py < y + h - r);
-        if (mid_row) {
-            for (int px = x0; px < x1; px++) {
-                row[px] = blend_px(row[px], sr, sg, sb, alpha);
-            }
-        } else {
+    const int ml = x + r, mr = x + w - r;
+    if (r <= 0 || w < 2 * r || h < 2 * r) {
+        for (int py = y0; py < y1; py++) {
+            uint16_t *row = cv->fb + py * cv->w;
             for (int px = x0; px < x1; px++) {
                 int cov = rrect_cover(px, py, (float)x, (float)y, (float)w, (float)h, (float)r);
-                if (cov) {
-                    int a = alpha * cov / 255;
-                    if (a > 0) row[px] = blend_px(row[px], sr, sg, sb, a);
-                }
+                if (cov > 0) row[px] = blend565(row[px], color, (uint32_t)alpha * (uint32_t)cov / 255U);
             }
+        }
+        return;
+    }
+    for (int py = y0; py < y1; py++) {
+        uint16_t *row = cv->fb + py * cv->w;
+        if (py >= y + r && py < y + h - r) {
+            blend_row_fast(row + x0, x1 - x0, color, alpha);
+            continue;
+        }
+        int mx0 = x0 > ml ? x0 : ml;
+        int mx1 = x1 < mr ? x1 : mr;
+        if (mx0 < mx1) blend_row_fast(row + mx0, mx1 - mx0, color, alpha);
+        int lx0 = x0 > x ? x0 : x, lx1 = x1 < ml ? x1 : ml;
+        for (int px = lx0; px < lx1; px++) {
+            int cov = rrect_cover(px, py, (float)x, (float)y, (float)w, (float)h, (float)r);
+            if (cov > 0) row[px] = blend565(row[px], color, (uint32_t)alpha * (uint32_t)cov / 255U);
+        }
+        int rx0 = x0 > mr ? x0 : mr, rx1 = x1 < x + w ? x1 : x + w;
+        for (int px = rx0; px < rx1; px++) {
+            int cov = rrect_cover(px, py, (float)x, (float)y, (float)w, (float)h, (float)r);
+            if (cov > 0) row[px] = blend565(row[px], color, (uint32_t)alpha * (uint32_t)cov / 255U);
         }
     }
 }
@@ -161,8 +237,9 @@ void ed_fill_round_rect(ed_canvas_t *cv, int x, int y, int w, int h, int r, ed_c
 void ed_stroke_round_rect(ed_canvas_t *cv, int x, int y, int w, int h, int r, int thickness,
                           ed_color_t color, uint8_t alpha)
 {
-    if (thickness <= 0 || w <= 0 || h <= 0) return;
-    int sr = unpack_r(color), sg = unpack_g(color), sb = unpack_b(color);
+    if (thickness <= 0 || w <= 0 || h <= 0 || alpha == 0) return;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
     int x0 = x < cv->cx ? cv->cx : x;
     int y0 = y < cv->cy ? cv->cy : y;
     int x1 = x + w > cv->cx + cv->cw ? cv->cx + cv->cw : x + w;
@@ -171,21 +248,52 @@ void ed_stroke_round_rect(ed_canvas_t *cv, int x, int y, int w, int h, int r, in
     int ir = r - thickness;
     if (ir < 0) ir = 0;
     int iw = w - thickness * 2, ih = h - thickness * 2;
+    if (thickness > r || w < 2 * r || h < 2 * r || iw <= 0 || ih <= 0) {
+        for (int py = y0; py < y1; py++) {
+            uint16_t *row = cv->fb + py * cv->w;
+            for (int px = x0; px < x1; px++) {
+                int c_out = rrect_cover(px, py, (float)x, (float)y, (float)w, (float)h, (float)r);
+                if (!c_out) continue;
+                int c_in = rrect_cover(px, py, (float)(x + thickness), (float)(y + thickness),
+                                       (float)iw, (float)ih, (float)ir);
+                int cov = c_out - c_in;
+                if (cov > 0) row[px] = blend565(row[px], color, (uint32_t)alpha * (uint32_t)cov / 255U);
+            }
+        }
+        return;
+    }
+    const int ml = x + r, mr = x + w - r;
     for (int py = y0; py < y1; py++) {
         uint16_t *row = cv->fb + py * cv->w;
-        for (int px = x0; px < x1; px++) {
+        if (py >= y + r && py < y + h - r) {
+            int lx1 = x1 < x + thickness ? x1 : x + thickness;
+            if (x0 < lx1) blend_row_fast(row + x0, lx1 - x0, color, alpha);
+            int rx0 = x0 > x + w - thickness ? x0 : x + w - thickness;
+            if (rx0 < x1) blend_row_fast(row + rx0, x1 - rx0, color, alpha);
+            continue;
+        }
+        if (py < y + thickness || py >= y + h - thickness) {
+            int mx0 = x0 > ml ? x0 : ml;
+            int mx1 = x1 < mr ? x1 : mr;
+            if (mx0 < mx1) blend_row_fast(row + mx0, mx1 - mx0, color, alpha);
+        }
+        int lx0 = x0 > x ? x0 : x, lx1 = x1 < ml ? x1 : ml;
+        for (int px = lx0; px < lx1; px++) {
             int c_out = rrect_cover(px, py, (float)x, (float)y, (float)w, (float)h, (float)r);
             if (!c_out) continue;
-            int c_in = 0;
-            if (iw > 0 && ih > 0) {
-                c_in = rrect_cover(px, py, (float)(x + thickness), (float)(y + thickness),
+            int c_in = rrect_cover(px, py, (float)(x + thickness), (float)(y + thickness),
                                    (float)iw, (float)ih, (float)ir);
-            }
             int cov = c_out - c_in;
-            if (cov > 0) {
-                int a = alpha * cov / 255;
-                if (a > 0) row[px] = blend_px(row[px], sr, sg, sb, a);
-            }
+            if (cov > 0) row[px] = blend565(row[px], color, (uint32_t)alpha * (uint32_t)cov / 255U);
+        }
+        int rx0 = x0 > mr ? x0 : mr, rx1 = x1 < x + w ? x1 : x + w;
+        for (int px = rx0; px < rx1; px++) {
+            int c_out = rrect_cover(px, py, (float)x, (float)y, (float)w, (float)h, (float)r);
+            if (!c_out) continue;
+            int c_in = rrect_cover(px, py, (float)(x + thickness), (float)(y + thickness),
+                                   (float)iw, (float)ih, (float)ir);
+            int cov = c_out - c_in;
+            if (cov > 0) row[px] = blend565(row[px], color, (uint32_t)alpha * (uint32_t)cov / 255U);
         }
     }
 }
@@ -193,23 +301,40 @@ void ed_stroke_round_rect(ed_canvas_t *cv, int x, int y, int w, int h, int r, in
 void ed_fill_circle_a(ed_canvas_t *cv, int cx, int cy, int r, ed_color_t color, uint8_t alpha)
 {
     if (r <= 0 || alpha == 0) return;
-    int sr = unpack_r(color), sg = unpack_g(color), sb = unpack_b(color);
     int x0 = cx - r - 1, y0 = cy - r - 1, x1 = cx + r + 2, y1 = cy + r + 2;
     if (x0 < cv->cx) x0 = cv->cx;
     if (y0 < cv->cy) y0 = cv->cy;
     if (x1 > cv->cx + cv->cw) x1 = cv->cx + cv->cw;
     if (y1 > cv->cy + cv->ch) y1 = cv->cy + cv->ch;
-    float fcx = cx + 0.5f, fcy = cy + 0.5f;
+    if (x0 >= x1 || y0 >= y1) return;
+    const float r_full2 = (float)(r - 0.5f) * (float)(r - 0.5f);
+    const float r_out = (float)r + 0.5f;
+    const float r_out2 = r_out * r_out;
     for (int py = y0; py < y1; py++) {
+        int dy = py - cy;
+        if ((float)dy * (float)dy >= r_out2) continue;
         uint16_t *row = cv->fb + py * cv->w;
+        float dy2 = (float)dy * (float)dy;
+        float in2 = r_full2 - dy2;
+        int half_full = in2 > 0.0f ? (int)sqrtf(in2) : -1;
+        if (half_full > r) half_full = r;
+        int fx0 = x1, fx1 = x0;
+        if (half_full >= 0) {
+            fx0 = cx - half_full;
+            fx1 = cx + half_full + 1;
+            if (fx0 < x0) fx0 = x0;
+            if (fx1 > x1) fx1 = x1;
+            if (fx0 < fx1) blend_row_fast(row + fx0, fx1 - fx0, color, alpha);
+        }
         for (int px = x0; px < x1; px++) {
-            float dx = px + 0.5f - fcx, dy = py + 0.5f - fcy;
-            float d = sqrtf(dx * dx + dy * dy);
-            float cov = (float)r + 0.5f - d;
+            if (px >= fx0 && px < fx1) continue;
+            int dx = px - cx;
+            float d = sqrtf((float)dx * (float)dx + dy2);
+            float cov = r_out - d;
             if (cov <= 0.0f) continue;
             int c = cov >= 1.0f ? 255 : (int)(cov * 255.0f);
-            int a = alpha * c / 255;
-            row[px] = blend_px(row[px], sr, sg, sb, a);
+            uint32_t a = (uint32_t)alpha * (uint32_t)c / 255U;
+            if (a > 0) row[px] = blend565(row[px], color, a);
         }
     }
 }
@@ -221,7 +346,6 @@ void ed_fill_circle(ed_canvas_t *cv, int cx, int cy, int r, ed_color_t color)
 
 void ed_draw_line(ed_canvas_t *cv, int x0, int y0, int x1, int y1, int thickness, ed_color_t color, uint8_t alpha)
 {
-    int sr = unpack_r(color), sg = unpack_g(color), sb = unpack_b(color);
     float half = thickness * 0.5f;
     int minx = (x0 < x1 ? x0 : x1) - thickness - 1;
     int maxx = (x0 > x1 ? x0 : x1) + thickness + 1;
@@ -245,8 +369,8 @@ void ed_draw_line(ed_canvas_t *cv, int x0, int y0, int x1, int y1, int thickness
             float cov = half + 0.5f - d;
             if (cov <= 0) continue;
             int c = cov >= 1.0f ? 255 : (int)(cov * 255.0f);
-            int a = alpha * c / 255;
-            row[px] = blend_px(row[px], sr, sg, sb, a);
+            uint32_t a = (uint32_t)alpha * (uint32_t)c / 255U;
+            if (a > 0) row[px] = blend565(row[px], color, a);
         }
     }
 }
@@ -266,23 +390,38 @@ void ed_fill_round_rect_gradient_v(ed_canvas_t *cv, int x, int y, int w, int h, 
     if (h <= 0 || w <= 0) return;
     if (r > w / 2) r = w / 2;
     if (r > h / 2) r = h / 2;
+    const int ml = x + r, mr = x + w - r;
     for (int i = 0; i < h; i++) {
-        int t = h > 1 ? i * 255 / (h - 1) : 0;
-        ed_color_t c = ed_lerp_color(top, bottom, t);
-        int sr = unpack_r(c), sg = unpack_g(c), sb = unpack_b(c);
         int py = y + i;
         int px0 = x < cv->cx ? cv->cx : x;
         int px1 = x + w > cv->cx + cv->cw ? cv->cx + cv->cw : x + w;
         if (py < cv->cy || py >= cv->cy + cv->ch || px0 >= px1) continue;
+        int t = h > 1 ? i * 255 / (h - 1) : 0;
+        ed_color_t c = ed_lerp_color(top, bottom, t);
         uint16_t *row = cv->fb + py * cv->w;
-        bool mid = (i >= r && i < h - r);
-        for (int px = px0; px < px1; px++) {
-            if (mid) {
-                row[px] = c;
-            } else {
+        if (r <= 0 || w < 2 * r || h < 2 * r) {
+            for (int px = px0; px < px1; px++) {
                 int cov = rrect_cover(px, py, (float)x, (float)y, (float)w, (float)h, (float)r);
-                if (cov) row[px] = blend_px(row[px], sr, sg, sb, cov);
+                if (cov > 0) row[px] = blend565(row[px], c, (uint32_t)cov);
             }
+            continue;
+        }
+        if (i >= r && i < h - r) {
+            fill_row_fast(row + px0, px1 - px0, c);
+            continue;
+        }
+        int mx0 = px0 > ml ? px0 : ml;
+        int mx1 = px1 < mr ? px1 : mr;
+        if (mx0 < mx1) fill_row_fast(row + mx0, mx1 - mx0, c);
+        int lx0 = px0 > x ? px0 : x, lx1 = px1 < ml ? px1 : ml;
+        for (int px = lx0; px < lx1; px++) {
+            int cov = rrect_cover(px, py, (float)x, (float)y, (float)w, (float)h, (float)r);
+            if (cov > 0) row[px] = blend565(row[px], c, (uint32_t)cov);
+        }
+        int rx0 = px0 > mr ? px0 : mr, rx1 = px1 < x + w ? px1 : x + w;
+        for (int px = rx0; px < rx1; px++) {
+            int cov = rrect_cover(px, py, (float)x, (float)y, (float)w, (float)h, (float)r);
+            if (cov > 0) row[px] = blend565(row[px], c, (uint32_t)cov);
         }
     }
 }
@@ -385,12 +524,32 @@ int ed_font_load(ed_font_t *f, const uint8_t *data, size_t len)
     return 0;
 }
 
+#define FONT_CACHE_WAYS 64
+typedef struct {
+    uint32_t cp;
+    const uint8_t *entry;
+} font_cache_t;
+static font_cache_t s_font_cache[3][FONT_CACHE_WAYS];
+static bool s_font_cache_init;
+
+static void font_cache_reset(void)
+{
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < FONT_CACHE_WAYS; j++) {
+            s_font_cache[i][j].cp = 0xFFFFFFFEu;
+            s_font_cache[i][j].entry = NULL;
+        }
+    }
+    s_font_cache_init = true;
+}
+
 bool ed_fonts_init(const uint8_t *f16, size_t l16, const uint8_t *f20, size_t l20,
                    const uint8_t *f24, size_t l24)
 {
     s_fonts_loaded[0] = ed_font_load(&s_fonts[0], f16, l16) == 0;
     s_fonts_loaded[1] = ed_font_load(&s_fonts[1], f20, l20) == 0;
     s_fonts_loaded[2] = ed_font_load(&s_fonts[2], f24, l24) == 0;
+    font_cache_reset();
     return s_fonts_loaded[0] || s_fonts_loaded[1] || s_fonts_loaded[2];
 }
 
@@ -410,6 +569,21 @@ static const uint8_t *font_find_glyph(ed_font_t *f, uint32_t cp)
 {
     if (!f || !f->count) return NULL;
     if (cp == f->last_cp) return f->last_entry;
+    int fi = -1;
+    if (s_font_cache_init) {
+        for (int i = 0; i < 3; i++) {
+            if (f == &s_fonts[i]) { fi = i; break; }
+        }
+    }
+    font_cache_t *slot = NULL;
+    if (fi >= 0) {
+        slot = &s_font_cache[fi][cp & (FONT_CACHE_WAYS - 1)];
+        if (slot->cp == cp) {
+            f->last_cp = cp;
+            f->last_entry = slot->entry;
+            return slot->entry;
+        }
+    }
     uint32_t lo = 0, hi = f->count;
     const uint8_t *res = NULL;
     while (lo < hi) {
@@ -422,6 +596,10 @@ static const uint8_t *font_find_glyph(ed_font_t *f, uint32_t cp)
         }
         if (c < cp) lo = mid + 1;
         else hi = mid;
+    }
+    if (slot) {
+        slot->cp = cp;
+        slot->entry = res;
     }
     f->last_cp = cp;
     f->last_entry = res;
@@ -470,7 +648,6 @@ static void glyph_blit(ed_canvas_t *cv, int gx, int gy, ed_font_t *f, const uint
     int rb = e[15];
     if (w <= 0 || h <= 0 || off == 0) return;
     if (off + (uint32_t)(rb * h) > f->len) return;
-    int sr = unpack_r(color), sg = unpack_g(color), sb = unpack_b(color);
     int dx0 = gx + bx * scale;
     int dy0 = gy + by * scale;
     int dw = w * scale, dh = h * scale;
@@ -480,6 +657,21 @@ static void glyph_blit(ed_canvas_t *cv, int gx, int gy, ed_font_t *f, const uint
     int y1 = dy0 + dh > cv->cy + cv->ch ? cv->cy + cv->ch : dy0 + dh;
     if (x0 >= x1 || y0 >= y1) return;
     const uint8_t *bmp = f->data + off;
+    if (scale == 1 && alpha == 255) {
+        for (int py = y0; py < y1; py++) {
+            const uint8_t *line = bmp + (py - dy0) * rb;
+            uint16_t *row = cv->fb + py * cv->w;
+            int sx = x0 - dx0;
+            for (int px = x0; px < x1; px++, sx++) {
+                uint8_t b = line[sx >> 1];
+                int a4 = (sx & 1) ? (b & 0x0F) : (b >> 4);
+                if (!a4) continue;
+                if (a4 == 15) row[px] = color;
+                else row[px] = blend565(row[px], color, (uint32_t)a4 * 17U);
+            }
+        }
+        return;
+    }
     for (int py = y0; py < y1; py++) {
         int sy = (py - dy0) / scale;
         const uint8_t *line = bmp + sy * rb;
@@ -489,13 +681,10 @@ static void glyph_blit(ed_canvas_t *cv, int gx, int gy, ed_font_t *f, const uint
             uint8_t b = line[sx >> 1];
             int a4 = (sx & 1) ? (b & 0x0F) : (b >> 4);
             if (!a4) continue;
-            int a = a4 * 17;
-            a = (a * alpha) / 255;
-            if (a >= 250) {
-                row[px] = pack_rgb(sr, sg, sb);
-            } else if (a > 0) {
-                row[px] = blend_px(row[px], sr, sg, sb, a);
-            }
+            uint32_t a = (uint32_t)a4 * 17U;
+            if (alpha != 255) a = a * alpha / 255U;
+            if (a >= 250) row[px] = color;
+            else if (a > 0) row[px] = blend565(row[px], color, a);
         }
     }
 }
@@ -633,32 +822,39 @@ typedef struct {
 
 static const uint8_t *s_icon_blob;
 static uint32_t s_icon_count;
-static ed_icon_t s_icon_cache;
-static bool s_icon_cache_valid;
+#define ICON_CACHE_SIZE 16
+static ed_icon_t s_icon_cache[ICON_CACHE_SIZE];
+static bool s_icon_cache_valid[ICON_CACHE_SIZE];
 
 int ed_icons_load(const uint8_t *blob, size_t len)
 {
     if (!blob || len < 8 || memcmp(blob, "EDIC", 4) != 0) return -1;
     s_icon_blob = blob;
     s_icon_count = rd32(blob + 4);
-    s_icon_cache_valid = false;
+    memset(s_icon_cache_valid, 0, sizeof(s_icon_cache_valid));
     return (int)s_icon_count;
 }
 
 static const ed_icon_t *icon_find(const char *name)
 {
-    if (!s_icon_blob) return NULL;
-    if (s_icon_cache_valid && strcmp(s_icon_cache.name, name) == 0) return &s_icon_cache;
+    if (!s_icon_blob || !name) return NULL;
+    uint32_t h = 2166136261u;
+    for (const char *p = name; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+    int slot = (int)(h & (ICON_CACHE_SIZE - 1));
+    if (s_icon_cache_valid[slot] && strcmp(s_icon_cache[slot].name, name) == 0) {
+        return &s_icon_cache[slot];
+    }
     for (uint32_t i = 0; i < s_icon_count; i++) {
         const uint8_t *e = s_icon_blob + 8 + i * 36;
         if (strncmp((const char *)e, name, 23) == 0) {
-            memcpy(s_icon_cache.name, e, 24);
-            s_icon_cache.name[23] = 0;
-            s_icon_cache.w = (uint16_t)(rd32(e + 24) & 0xFFFF);
-            s_icon_cache.h = (uint16_t)(rd32(e + 28) & 0xFFFF);
-            s_icon_cache.alpha = s_icon_blob + rd32(e + 32);
-            s_icon_cache_valid = true;
-            return &s_icon_cache;
+            ed_icon_t *c = &s_icon_cache[slot];
+            memcpy(c->name, e, 24);
+            c->name[23] = 0;
+            c->w = (uint16_t)(rd32(e + 24) & 0xFFFF);
+            c->h = (uint16_t)(rd32(e + 28) & 0xFFFF);
+            c->alpha = s_icon_blob + rd32(e + 32);
+            s_icon_cache_valid[slot] = true;
+            return c;
         }
     }
     return NULL;
@@ -667,25 +863,31 @@ static const ed_icon_t *icon_find(const char *name)
 void ed_icon_draw(ed_canvas_t *cv, const char *name, int x, int y, int size, ed_color_t color, uint8_t alpha)
 {
     const ed_icon_t *ic = icon_find(name);
-    if (!ic) return;
-    int sr = unpack_r(color), sg = unpack_g(color), sb = unpack_b(color);
+    if (!ic || size <= 0) return;
     int x0 = x < cv->cx ? cv->cx : x;
     int y0 = y < cv->cy ? cv->cy : y;
     int x1 = x + size > cv->cx + cv->cw ? cv->cx + cv->cw : x + size;
     int y1 = y + size > cv->cy + cv->ch ? cv->cy + cv->ch : y + size;
     if (x0 >= x1 || y0 >= y1) return;
     int rb = ic->w / 2;
+    int map[128];
+    bool use_map = size <= 128;
+    if (use_map) {
+        for (int i = 0; i < size; i++) map[i] = i * ic->w / size;
+    }
     for (int py = y0; py < y1; py++) {
         int sy = (py - y) * ic->h / size;
         const uint8_t *line = ic->alpha + sy * rb;
         uint16_t *row = cv->fb + py * cv->w;
         for (int px = x0; px < x1; px++) {
-            int sx = (px - x) * ic->w / size;
+            int sx = use_map ? map[px - x] : (px - x) * ic->w / size;
             uint8_t b = line[sx >> 1];
             int a4 = (sx & 1) ? (b & 0x0F) : (b >> 4);
             if (!a4) continue;
-            int a = a4 * 17 * alpha / 255;
-            if (a > 0) row[px] = blend_px(row[px], sr, sg, sb, a);
+            uint32_t a = (uint32_t)a4 * 17U;
+            if (alpha != 255) a = a * alpha / 255U;
+            if (a >= 250) row[px] = color;
+            else if (a > 0) row[px] = blend565(row[px], color, a);
         }
     }
 }
@@ -728,35 +930,66 @@ void ed_appicon_draw_raw(ed_canvas_t *cv, const uint8_t *data, int x, int y, int
     if (!data || size <= 0) return;
     const uint16_t *rgb = (const uint16_t *)data;
     const uint8_t *al = data + 96 * 96 * 2;
+    static int sx0[128], sx1[128], swx[128];
+    const bool use_x = size <= 128;
+    if (use_x) {
+        for (int dx = 0; dx < size; dx++) {
+            float sx = ((dx + 0.5f) * 96.0f / (float)size) - 0.5f;
+            int x0 = (int)floorf(sx);
+            float fx = sx - x0;
+            if (x0 < 0) { x0 = 0; fx = 0; }
+            sx0[dx] = x0;
+            sx1[dx] = x0 + 1 < 96 ? x0 + 1 : 95;
+            swx[dx] = (int)(fx * 256.0f + 0.5f);
+        }
+    }
     for (int dy = 0; dy < size; dy++) {
         int py = y + dy;
         if (py < cv->cy || py >= cv->cy + cv->ch) continue;
-        float sy = ((dy + 0.5f) * 96.0f / size) - 0.5f;
+        float sy = ((dy + 0.5f) * 96.0f / (float)size) - 0.5f;
         int y0 = (int)floorf(sy);
         float fy = sy - y0;
         if (y0 < 0) { y0 = 0; fy = 0; }
         int y1 = y0 + 1 < 96 ? y0 + 1 : 95;
+        int wy = (int)(fy * 256.0f + 0.5f);
+        int iwy = 256 - wy;
+        const uint16_t *r0 = rgb + y0 * 96, *r1 = rgb + y1 * 96;
+        const uint8_t *a0 = al + y0 * 48, *a1 = al + y1 * 48;
+        uint16_t *row = cv->fb + py * cv->w;
         for (int dx = 0; dx < size; dx++) {
             int px = x + dx;
             if (px < cv->cx || px >= cv->cx + cv->cw) continue;
-            float sx = ((dx + 0.5f) * 96.0f / size) - 0.5f;
-            int x0 = (int)floorf(sx);
-            float fx = sx - x0;
-            if (x0 < 0) { x0 = 0; fx = 0; }
-            int x1 = x0 + 1 < 96 ? x0 + 1 : 95;
-            float w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
-            uint16_t c00 = rgb[y0 * 96 + x0], c10 = rgb[y0 * 96 + x1];
-            uint16_t c01 = rgb[y1 * 96 + x0], c11 = rgb[y1 * 96 + x1];
-            int r = (int)((unpack_r(c00) * w00 + unpack_r(c10) * w10 + unpack_r(c01) * w01 + unpack_r(c11) * w11) + 0.5f);
-            int g = (int)((unpack_g(c00) * w00 + unpack_g(c10) * w10 + unpack_g(c01) * w01 + unpack_g(c11) * w11) + 0.5f);
-            int b = (int)((unpack_b(c00) * w00 + unpack_b(c10) * w10 + unpack_b(c01) * w01 + unpack_b(c11) * w11) + 0.5f);
-            int a00 = (((al[y0 * 48 + (x0 >> 1)] >> ((x0 & 1) ? 0 : 4)) & 0x0F)) * 17;
-            int a10 = (((al[y0 * 48 + (x1 >> 1)] >> ((x1 & 1) ? 0 : 4)) & 0x0F)) * 17;
-            int a01 = (((al[y1 * 48 + (x0 >> 1)] >> ((x0 & 1) ? 0 : 4)) & 0x0F)) * 17;
-            int a11 = (((al[y1 * 48 + (x1 >> 1)] >> ((x1 & 1) ? 0 : 4)) & 0x0F)) * 17;
-            int a = (int)((a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11) + 0.5f);
-            if (a <= 0) continue;
-            cv->fb[py * cv->w + px] = blend_px(cv->fb[py * cv->w + px], r, g, b, a);
+            int x0 = use_x ? sx0[dx] : 0;
+            int x1 = use_x ? sx1[dx] : 0;
+            int wx = use_x ? swx[dx] : 0;
+            if (!use_x) {
+                float sx = ((dx + 0.5f) * 96.0f / (float)size) - 0.5f;
+                x0 = (int)floorf(sx);
+                float fx = sx - x0;
+                if (x0 < 0) { x0 = 0; fx = 0; }
+                x1 = x0 + 1 < 96 ? x0 + 1 : 95;
+                wx = (int)(fx * 256.0f + 0.5f);
+            }
+            int iwx = 256 - wx;
+            uint32_t w00 = (uint32_t)iwx * (uint32_t)iwy;
+            uint32_t w10 = (uint32_t)wx * (uint32_t)iwy;
+            uint32_t w01 = (uint32_t)iwx * (uint32_t)wy;
+            uint32_t w11 = (uint32_t)wx * (uint32_t)wy;
+            uint32_t c00 = r0[x0], c10 = r0[x1], c01 = r1[x0], c11 = r1[x1];
+            uint32_t r = (((c00 >> 11) & 31U) * w00 + ((c10 >> 11) & 31U) * w10 +
+                          ((c01 >> 11) & 31U) * w01 + ((c11 >> 11) & 31U) * w11 + 32768U) >> 16;
+            uint32_t g = (((c00 >> 5) & 63U) * w00 + ((c10 >> 5) & 63U) * w10 +
+                          ((c01 >> 5) & 63U) * w01 + ((c11 >> 5) & 63U) * w11 + 32768U) >> 16;
+            uint32_t b = ((c00 & 31U) * w00 + (c10 & 31U) * w10 +
+                          (c01 & 31U) * w01 + (c11 & 31U) * w11 + 32768U) >> 16;
+            uint32_t a00 = (uint32_t)((a0[x0 >> 1] >> ((x0 & 1) ? 0 : 4)) & 0x0F) * 17U;
+            uint32_t a10 = (uint32_t)((a0[x1 >> 1] >> ((x1 & 1) ? 0 : 4)) & 0x0F) * 17U;
+            uint32_t a01 = (uint32_t)((a1[x0 >> 1] >> ((x0 & 1) ? 0 : 4)) & 0x0F) * 17U;
+            uint32_t a11 = (uint32_t)((a1[x1 >> 1] >> ((x1 & 1) ? 0 : 4)) & 0x0F) * 17U;
+            uint32_t a = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11 + 32768U) >> 16;
+            if (a == 0) continue;
+            uint32_t packed = (r << 11) | (g << 5) | b;
+            row[px] = blend565(row[px], (ed_color_t)packed, a);
         }
     }
 }

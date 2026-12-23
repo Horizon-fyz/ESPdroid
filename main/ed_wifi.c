@@ -981,6 +981,9 @@ const char *ed_wifi_sta_ssid(void)
 
 char *ed_wifi_http_get(const char *url, int *out_len, int timeout_ms)
 {
+    static char *s_http_buf;
+    static size_t s_http_cap;
+    if (out_len) *out_len = 0;
     if (!url) return NULL;
     esp_http_client_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1008,31 +1011,35 @@ char *ed_wifi_http_get(const char *url, int *out_len, int timeout_ms)
         return NULL;
     }
     const size_t max_len = 512 * 1024;
-    size_t cap = 8192, len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) {
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        return NULL;
+    if (s_http_cap < 8192) {
+        char *nb = (char *)realloc(s_http_buf, 8192);
+        if (!nb) {
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            return NULL;
+        }
+        s_http_buf = nb;
+        s_http_cap = 8192;
     }
+    size_t len = 0;
     bool ok = true;
     for (;;) {
-        if (len + 4096 + 1 > cap) {
-            if (cap >= max_len) {
+        if (len + 4096 + 1 > s_http_cap) {
+            if (s_http_cap >= max_len) {
                 ok = false;
                 break;
             }
-            size_t ncap = cap * 2;
+            size_t ncap = s_http_cap * 2;
             if (ncap > max_len) ncap = max_len;
-            char *nb = (char *)realloc(buf, ncap);
+            char *nb = (char *)realloc(s_http_buf, ncap);
             if (!nb) {
                 ok = false;
                 break;
             }
-            buf = nb;
-            cap = ncap;
+            s_http_buf = nb;
+            s_http_cap = ncap;
         }
-        int r = esp_http_client_read(client, buf + len, (int)(cap - len - 1));
+        int r = esp_http_client_read(client, s_http_buf + len, (int)(s_http_cap - len - 1));
         if (r < 0) {
             ok = false;
             break;
@@ -1042,11 +1049,8 @@ char *ed_wifi_http_get(const char *url, int *out_len, int timeout_ms)
     }
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
-    if (!ok || len == 0) {
-        free(buf);
-        return NULL;
-    }
-    buf[len] = 0;
+    if (!ok || len == 0) return NULL;
+    s_http_buf[len] = 0;
     if (out_len) *out_len = (int)len;
-    return buf;
+    return s_http_buf;
 }

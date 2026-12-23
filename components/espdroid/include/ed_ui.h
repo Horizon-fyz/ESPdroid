@@ -41,6 +41,7 @@ extern const ed_app_ui_t ed_ui_manager;
 extern const ed_app_ui_t ed_ui_wireless;
 extern const ed_app_ui_t ed_ui_settings;
 extern const ed_app_ui_t ed_ui_hardware;
+extern const ed_app_ui_t ed_ui_camera;
 extern const ed_app_ui_t ed_ui_unsupported;
 void ed_ui_launcher_enter(void);
 void ed_ui_launcher_exit(void);

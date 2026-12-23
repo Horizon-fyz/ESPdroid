@@ -4,6 +4,7 @@
 
 #include "ed_apps.h"
 #include "ed_online.h"
+#include "ed_pinyin.h"
 #include "ed_sys.h"
 #include "ed_txtbook.h"
 
@@ -99,6 +100,10 @@ typedef struct {
     /* online search / loading states */
     int search_state;
     char query[48];
+    bool search_kb_open;
+    char py[12];
+    int cand_page;
+    int kb_layer;
     bool cat_loading;
     bool reader_loading;
     char reader_error[200];
@@ -590,6 +595,10 @@ static void open_search_page(void)
     stop_inertia();
     s.page = FQ_SEARCH;
     s.scroll = 0;
+    s.search_kb_open = false;
+    s.py[0] = 0;
+    s.cand_page = 0;
+    s.kb_layer = 0;
     const char *kw = ed_online_keyword();
     snprintf(s.query, sizeof(s.query), "%s", kw ? kw : "");
     s.search_state = (kw && kw[0] && ed_online_result_count() > 0) ? SEARCH_DONE : SEARCH_IDLE;
@@ -661,6 +670,380 @@ static void start_search(const char *kw)
     hist_add(clean);
     ed_ui_invalidate();
     ed_ui_request_net(ED_NET_SEARCH, clean, 0);
+}
+
+/* ---------------- on-device pinyin search keyboard ---------------- */
+
+enum { SK_CHAR = 0, SK_BACK, SK_SPACE, SK_LAYER, SK_SEARCH };
+
+typedef struct {
+    int x, y, w, h;
+    int kind;
+    char code;
+    const char *label;
+    bool accent;
+} skey_t;
+
+static bool utf8_cp_to_str(uint32_t cp, char out[5])
+{
+    if (cp == 0) { out[0] = 0; return false; }
+    if (cp < 0x80) {
+        out[0] = (char)cp; out[1] = 0; return true;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        out[2] = 0;
+        return true;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        out[3] = 0;
+        return true;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    out[4] = 0;
+    return true;
+}
+
+static bool query_append_cp(uint32_t cp)
+{
+    char tmp[5];
+    if (!utf8_cp_to_str(cp, tmp)) return false;
+    size_t len = strlen(s.query), add = strlen(tmp);
+    if (len + add >= sizeof(s.query)) return false;
+    memcpy(s.query + len, tmp, add + 1);
+    return true;
+}
+
+static bool query_append_ascii(char c)
+{
+    size_t len = strlen(s.query);
+    if (len + 1 >= sizeof(s.query)) return false;
+    s.query[len] = c;
+    s.query[len + 1] = 0;
+    return true;
+}
+
+static void search_keyboard_open(void)
+{
+    s.search_kb_open = true;
+    s.py[0] = 0;
+    s.cand_page = 0;
+    s.kb_layer = 0;
+    ed_ui_invalidate();
+}
+
+static void search_keyboard_close(void)
+{
+    s.search_kb_open = false;
+    s.py[0] = 0;
+    s.cand_page = 0;
+    ed_ui_invalidate();
+}
+
+static int search_cand_total(void)
+{
+    return s.py[0] ? ed_pinyin_count(s.py) : 0;
+}
+
+static void search_kb_commit(int index)
+{
+    uint32_t cp = ed_pinyin_at(s.py, index);
+    if (!cp) return;
+    if (!query_append_cp(cp)) {
+        ed_ui_toast("关键词过长");
+        return;
+    }
+    s.py[0] = 0;
+    s.cand_page = 0;
+    ed_ui_invalidate();
+}
+
+static int search_kb_build(skey_t *ks)
+{
+    int n = 0;
+    const int y0 = 204;
+    const int h = 46;
+    if (s.kb_layer == 0) {
+        static const char *r0 = "qwertyuiop";
+        for (int i = 0; r0[i]; i++, n++) {
+            skey_t *k = &ks[n];
+            memset(k, 0, sizeof(*k));
+            k->x = 12 + i * 46; k->y = y0; k->w = 42; k->h = h;
+            k->kind = SK_CHAR; k->code = r0[i];
+        }
+        static const char *r1 = "asdfghjkl";
+        int total = 9 * 42 + 8 * 4;
+        int sx = (ED_SCREEN_W - total) / 2;
+        for (int i = 0; r1[i]; i++, n++) {
+            skey_t *k = &ks[n];
+            memset(k, 0, sizeof(*k));
+            k->x = sx + i * 46; k->y = y0 + 52; k->w = 42; k->h = h;
+            k->kind = SK_CHAR; k->code = r1[i];
+        }
+        static const char *r2 = "zxcvbnm";
+        for (int i = 0; r2[i]; i++, n++) {
+            skey_t *k = &ks[n];
+            memset(k, 0, sizeof(*k));
+            k->x = 20 + i * 46; k->y = y0 + 104; k->w = 42; k->h = h;
+            k->kind = SK_CHAR; k->code = r2[i];
+        }
+        skey_t *bk = &ks[n++];
+        memset(bk, 0, sizeof(*bk));
+        bk->x = 350; bk->y = y0 + 104; bk->w = 118; bk->h = h;
+        bk->kind = SK_BACK; bk->label = "退格";
+    } else {
+        static const char *r0 = "1234567890";
+        for (int i = 0; r0[i]; i++, n++) {
+            skey_t *k = &ks[n];
+            memset(k, 0, sizeof(*k));
+            k->x = 12 + i * 46; k->y = y0; k->w = 42; k->h = h;
+            k->kind = SK_CHAR; k->code = r0[i];
+        }
+        static const char *r1 = "-_=+/:;()@";
+        for (int i = 0; r1[i]; i++, n++) {
+            skey_t *k = &ks[n];
+            memset(k, 0, sizeof(*k));
+            k->x = 12 + i * 46; k->y = y0 + 52; k->w = 42; k->h = h;
+            k->kind = SK_CHAR; k->code = r1[i];
+        }
+        static const char *r2 = "#%&*!?+";
+        for (int i = 0; r2[i]; i++, n++) {
+            skey_t *k = &ks[n];
+            memset(k, 0, sizeof(*k));
+            k->x = 20 + i * 46; k->y = y0 + 104; k->w = 42; k->h = h;
+            k->kind = SK_CHAR; k->code = r2[i];
+        }
+        skey_t *bk = &ks[n++];
+        memset(bk, 0, sizeof(*bk));
+        bk->x = 350; bk->y = y0 + 104; bk->w = 118; bk->h = h;
+        bk->kind = SK_BACK; bk->label = "退格";
+    }
+    const int by = y0 + 156;
+    skey_t *ly = &ks[n++];
+    memset(ly, 0, sizeof(*ly));
+    ly->x = 12; ly->y = by; ly->w = 64; ly->h = h;
+    ly->kind = SK_LAYER; ly->label = s.kb_layer ? "ABC" : "?123";
+    skey_t *cm = &ks[n++];
+    memset(cm, 0, sizeof(*cm));
+    cm->x = 80; cm->y = by; cm->w = 36; cm->h = h;
+    cm->kind = SK_CHAR; cm->code = ',';
+    skey_t *sp = &ks[n++];
+    memset(sp, 0, sizeof(*sp));
+    sp->x = 120; sp->y = by; sp->w = 148; sp->h = h;
+    sp->kind = SK_SPACE; sp->label = "空格";
+    skey_t *dt = &ks[n++];
+    memset(dt, 0, sizeof(*dt));
+    dt->x = 272; dt->y = by; dt->w = 36; dt->h = h;
+    dt->kind = SK_CHAR; dt->code = '.';
+    skey_t *go = &ks[n++];
+    memset(go, 0, sizeof(*go));
+    go->x = 312; go->y = by; go->w = 156; go->h = h;
+    go->kind = SK_SEARCH; go->label = "搜索"; go->accent = true;
+    return n;
+}
+
+static void draw_search_keyboard(ed_canvas_t *cv)
+{
+    const ed_font_t *t16 = f16(), *t20 = f20(), *t24 = f24();
+    ed_fill(cv, ed_rgb(FQ_BG));
+    ed_canvas_set_clip(cv, 0, ED_CONTENT_Y, ED_SCREEN_W, ED_CONTENT_H);
+
+    /* header */
+    ed_fill_rect(cv, 0, ED_CONTENT_Y, ED_SCREEN_W, FQ_HEADER_BOTTOM - ED_CONTENT_Y, ed_rgb(FQ_CARD));
+    ed_fill_rect(cv, 0, FQ_HEADER_BOTTOM - 1, ED_SCREEN_W, 1, ed_rgb(FQ_LINE));
+    ed_icon_draw(cv, "back", 16, ED_CONTENT_Y + 17, 24, ed_rgb(FQ_TEXT), 255);
+    ed_text_draw(cv, 52, ED_CONTENT_Y + 16, t20, ed_rgb(FQ_TEXT), "搜索书名 / 作者");
+    ed_text_draw_right(cv, 460, ED_CONTENT_Y + 20, t16, ed_rgb(FQ_COLOR), "拼音输入");
+
+    /* input box */
+    ed_fill_round_rect(cv, 16, 90, 448, 48, 14, ed_rgb(FQ_CARD));
+    ed_stroke_round_rect(cv, 16, 90, 448, 48, 14, 1, ed_rgb(FQ_LINE), 255);
+    ed_icon_draw(cv, "search", 30, 102, 22, ed_rgb(FQ_MUTED), 255);
+    if (!s.query[0] && !s.py[0]) {
+        ed_text_draw(cv, 62, 100, t20, ed_rgb(FQ_MUTED), "输入书名或作者");
+    } else {
+        int qw = ed_text_width(t20, s.query);
+        if (qw > 220) {
+            ed_text_draw_ellipsis(cv, 62, 100, t20, ed_rgb(FQ_TEXT), s.query, 220);
+            qw = 220;
+        } else if (s.query[0]) {
+            ed_text_draw(cv, 62, 100, t20, ed_rgb(FQ_TEXT), s.query);
+        }
+        if (s.py[0]) {
+            int px = 62 + qw + 6;
+            if (px > 400) px = 400;
+            int room = 408 - px;
+            if (room < 10) room = 10;
+            ed_text_draw_ellipsis(cv, px, 100, t20, ed_rgb(FQ_COLOR), s.py, room);
+            int pw = ed_text_width(t20, s.py);
+            if (pw > room) pw = room;
+            ed_fill_rect(cv, px, 127, pw, 2, ed_rgb(FQ_COLOR));
+        }
+    }
+    if (s.query[0] || s.py[0]) {
+        ed_fill_circle(cv, 440, 114, 12, ed_rgb(0xE5E1D9));
+        ed_icon_draw_center(cv, "close", 440, 114, 14, ed_rgb(FQ_MUTED), 255);
+    }
+
+    /* candidates */
+    ed_fill_round_rect(cv, 16, 142, 448, 46, 12, ed_rgb(FQ_CARD));
+    ed_stroke_round_rect(cv, 16, 142, 448, 46, 12, 1, ed_rgb(FQ_LINE), 255);
+    int total = search_cand_total();
+    if (!s.py[0]) {
+        ed_text_draw(cv, 30, 154, t16, ed_rgb(FQ_MUTED), "输入拼音如 fan，点选候选字");
+    } else if (total <= 0) {
+        ed_text_draw(cv, 30, 154, t16, ed_rgb(0xD1432A), "无匹配拼音，检查拼写（ü 用 v）");
+    } else {
+        int pages = (total + 5) / 6;
+        if (s.cand_page >= pages) s.cand_page = pages - 1;
+        if (s.cand_page < 0) s.cand_page = 0;
+        bool can_prev = s.cand_page > 0;
+        bool can_next = s.cand_page + 1 < pages;
+        ed_icon_draw_center(cv, "arrow_left", 38, 165, 20,
+                            ed_rgb(can_prev ? FQ_COLOR : 0xCFCAC2), 255);
+        ed_icon_draw_center(cv, "arrow_right", 442, 165, 20,
+                            ed_rgb(can_next ? FQ_COLOR : 0xCFCAC2), 255);
+        for (int i = 0; i < 6; i++) {
+            int idx = s.cand_page * 6 + i;
+            if (idx >= total) break;
+            uint32_t cp = ed_pinyin_at(s.py, idx);
+            char tmp[5];
+            if (utf8_cp_to_str(cp, tmp)) {
+                ed_text_draw_center(cv, 91 + i * 58, 147, t24, ed_rgb(FQ_TEXT), tmp);
+            }
+        }
+    }
+
+    /* keys */
+    skey_t ks[48];
+    int n = search_kb_build(ks);
+    for (int i = 0; i < n; i++) {
+        skey_t *k = &ks[i];
+        ed_color_t bg = k->accent ? ed_rgb(FQ_COLOR) : ed_rgb(FQ_CARD);
+        ed_fill_round_rect(cv, k->x, k->y, k->w, k->h, 8, bg);
+        if (!k->accent) ed_stroke_round_rect(cv, k->x, k->y, k->w, k->h, 8, 1, ed_rgb(FQ_LINE), 255);
+        char one[2] = {0, 0};
+        const char *label = k->label;
+        if (k->kind == SK_CHAR) {
+            one[0] = k->code;
+            label = one;
+        }
+        ed_color_t fg = ed_rgb(k->accent ? 0xFFFFFF : FQ_TEXT);
+        ed_text_draw_center(cv, k->x + k->w / 2, k->y + (k->h - t20->line_height) / 2, t20, fg, label);
+    }
+}
+
+static void search_kb_touch(int x, int y, int phase)
+{
+    if (phase != ED_TOUCH_UP) return;
+    if (y < FQ_HEADER_BOTTOM) {
+        if (x < 70) search_keyboard_close();
+        return;
+    }
+    if (y >= 90 && y < 138) {
+        if ((s.query[0] || s.py[0]) && x >= 418) {
+            s.query[0] = 0;
+            s.py[0] = 0;
+            s.cand_page = 0;
+            ed_ui_invalidate();
+        }
+        return;
+    }
+    if (y >= 142 && y < 188) {
+        int total = search_cand_total();
+        if (total > 0) {
+            int pages = (total + 5) / 6;
+            if (s.cand_page >= pages) s.cand_page = pages - 1;
+            if (x >= 16 && x < 60) {
+                if (s.cand_page > 0) { s.cand_page--; ed_ui_invalidate(); }
+                return;
+            }
+            if (x >= 420 && x < 464) {
+                if (s.cand_page + 1 < pages) { s.cand_page++; ed_ui_invalidate(); }
+                return;
+            }
+            if (x >= 62 && x < 414) {
+                int slot = (x - 62) / 58;
+                int idx = s.cand_page * 6 + slot;
+                if (slot >= 0 && slot < 6 && idx < total) search_kb_commit(idx);
+            }
+        }
+        return;
+    }
+    skey_t ks[48];
+    int n = search_kb_build(ks);
+    for (int i = 0; i < n; i++) {
+        skey_t *k = &ks[i];
+        if (!ed_hit(x, y, k->x, k->y, k->w, k->h)) continue;
+        switch (k->kind) {
+        case SK_CHAR:
+            if (s.kb_layer == 0) {
+                int len = (int)strlen(s.py);
+                if (len < 7) {
+                    s.py[len] = k->code;
+                    s.py[len + 1] = 0;
+                    s.cand_page = 0;
+                } else {
+                    ed_ui_toast("拼音过长");
+                }
+            } else if (!query_append_ascii(k->code)) {
+                ed_ui_toast("关键词过长");
+            }
+            break;
+        case SK_BACK:
+            if (s.py[0]) {
+                s.py[strlen(s.py) - 1] = 0;
+                s.cand_page = 0;
+            } else {
+                int len = (int)strlen(s.query);
+                if (len > 0) {
+                    int i = len - 1;
+                    while (i > 0 && ((unsigned char)s.query[i] & 0xC0) == 0x80) i--;
+                    s.query[i] = 0;
+                }
+            }
+            break;
+        case SK_SPACE:
+            if (s.py[0]) {
+                if (search_cand_total() > 0) {
+                    search_kb_commit(0);
+                    return;
+                }
+                ed_ui_toast("无匹配拼音");
+                return;
+            }
+            if (!query_append_ascii(' ')) ed_ui_toast("关键词过长");
+            break;
+        case SK_LAYER:
+            s.kb_layer = s.kb_layer ? 0 : 1;
+            break;
+        case SK_SEARCH:
+            if (s.py[0]) {
+                if (search_cand_total() > 0) {
+                    search_kb_commit(0);
+                } else {
+                    ed_ui_toast("无匹配拼音");
+                    return;
+                }
+            }
+            if (!s.query[0]) {
+                ed_ui_toast("请输入关键词");
+                return;
+            }
+            search_keyboard_close();
+            start_search(s.query);
+            return;
+        }
+        ed_ui_invalidate();
+        return;
+    }
 }
 
 static void open_result(int idx)
@@ -1367,11 +1750,7 @@ static void search_layout_calc(search_layout_t *L)
 
 static void search_ip_hint(char *out, int outsz)
 {
-    const char *ip = NULL;
-    if (ed_sys.sta_connected && ed_sys.sta_connected() && ed_sys.sta_ip) ip = ed_sys.sta_ip();
-    if (!ip || !ip[0]) ip = (ed_sys.wifi_ip && ed_sys.wifi_ip()) ? ed_sys.wifi_ip() : "";
-    if (ip && ip[0]) snprintf(out, outsz, "手机浏览器打开 http://%s 可输入任意书名搜索", ip);
-    else snprintf(out, outsz, "用手机浏览器打开设备网页，即可输入任意书名搜索");
+    snprintf(out, outsz, "点击输入框，使用内置拼音键盘搜索书名或作者");
 }
 
 static void draw_search(ed_canvas_t *cv)
@@ -1949,6 +2328,10 @@ static void fanqie_draw(ed_canvas_t *cv)
         bg = tbg;
     }
     ed_fill(cv, ed_rgb(FQ_BG));
+    if (s.page == FQ_SEARCH && s.search_kb_open) {
+        draw_search_keyboard(cv);
+        return;
+    }
     if (s.page == FQ_READER) {
         draw_reader(cv);
         return;
@@ -2008,15 +2391,12 @@ static bool header_back(void)
     return false;
 }
 
-static void search_input_toast(void)
-{
-    char hint[128];
-    search_ip_hint(hint, sizeof(hint));
-    ed_ui_toast("%s", hint);
-}
-
 static void fq_touch(int x, int y, int phase)
 {
+    if (s.page == FQ_SEARCH && s.search_kb_open) {
+        search_kb_touch(x, y, phase);
+        return;
+    }
     if (s.page == FQ_READER) {
         if (s.reader_loading) return;
         if (s.reader_error[0]) {
@@ -2192,6 +2572,7 @@ static void fq_touch(int x, int y, int phase)
                 if (x < 70) header_back();
             } else if (s.page == FQ_HOME && x > 400 && x < 470) {
                 open_search_page();
+                search_keyboard_open();
             }
         }
         return;
@@ -2290,6 +2671,7 @@ static void fq_touch(int x, int y, int phase)
             store_layout_calc(&L);
             if (sub_y >= L.search_y && sub_y < L.search_y + 58) {
                 open_search_page();
+                search_keyboard_open();
                 return;
             }
             if (L.offline_y >= 0 && sub_y >= L.offline_y && sub_y < L.offline_y + 86) {
@@ -2422,7 +2804,7 @@ static void fq_touch(int x, int y, int phase)
             search_layout_t L;
             search_layout_calc(&L);
             if (sub_y >= L.input_y && sub_y < L.input_y + 52) {
-                search_input_toast();
+                search_keyboard_open();
                 return;
             }
             if (s.search_state == SEARCH_LOADING) {
@@ -2590,6 +2972,10 @@ static void fanqie_enter(const ed_app_t *app, const char *arg)
     s.reader_loading = false;
     s.reader_error[0] = 0;
     s.query[0] = 0;
+    s.search_kb_open = false;
+    s.py[0] = 0;
+    s.cand_page = 0;
+    s.kb_layer = 0;
     s.search_state = SEARCH_IDLE;
     const char *kw = ed_online_keyword();
     if (kw && kw[0]) snprintf(s.query, sizeof(s.query), "%s", kw);
@@ -2623,11 +3009,35 @@ static void fanqie_exit(void)
         }
         s.in_reader_timing = false;
     }
+    /* 离开番茄应用时释放排版行缓存与翻页快照，重新进入时按需重建 */
+    if (s.lines) { free(s.lines); s.lines = NULL; }
+    s.line_count = 0;
+    s.line_cap = 0;
+    s.layout_dirty = true;
+    if (s.page_snap) {
+#ifdef ESP_PLATFORM
+        heap_caps_free(s.page_snap);
+#else
+        free(s.page_snap);
+#endif
+        s.page_snap = NULL;
+    }
+    s.last_fb = NULL;
+    s.page_slide = 0;
+    s.page_ms = 0;
+    s.menu_open = false;
+    s.sheet_open = false;
+    s.search_kb_open = false;
+    s.py[0] = 0;
 }
 
 static bool fanqie_back(void)
 {
     stop_inertia();
+    if (s.page == FQ_SEARCH && s.search_kb_open) {
+        search_keyboard_close();
+        return true;
+    }
     if (s.page == FQ_READER) {
         if (s.sheet_open) {
             s.sheet_open = false;

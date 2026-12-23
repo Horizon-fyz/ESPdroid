@@ -1,5 +1,6 @@
 /* Host renderer/test harness for ESP-Droid UI and APK compatibility layer. */
 #include <direct.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -119,6 +120,8 @@ static void host_power_off(void) {}
 
 static char *load_fixture_file(const char *name, int *out_len)
 {
+    static char *s_http_buf;
+    static size_t s_http_cap;
     char path[256];
     snprintf(path, sizeof(path), "host/fixtures/%s", name);
     FILE *f = fopen(path, "rb");
@@ -130,16 +133,20 @@ static char *load_fixture_file(const char *name, int *out_len)
         fclose(f);
         return NULL;
     }
-    char *buf = (char *)malloc((size_t)n + 1);
-    if (!buf) {
-        fclose(f);
-        return NULL;
+    if ((size_t)n + 1 > s_http_cap) {
+        char *nb = (char *)realloc(s_http_buf, (size_t)n + 1);
+        if (!nb) {
+            fclose(f);
+            return NULL;
+        }
+        s_http_buf = nb;
+        s_http_cap = (size_t)n + 1;
     }
-    size_t rd = fread(buf, 1, (size_t)n, f);
+    size_t rd = fread(s_http_buf, 1, (size_t)n, f);
     fclose(f);
-    buf[rd] = 0;
+    s_http_buf[rd] = 0;
     if (out_len) *out_len = (int)rd;
-    return buf;
+    return s_http_buf;
 }
 
 static char *host_http_get(const char *url, int *out_len, int timeout_ms)
@@ -277,6 +284,137 @@ static void pump_net(void)
     }
 }
 
+/* ---------------- fake left-slot DVP camera ---------------- */
+
+static ed_camera_status_t s_fake_cam;
+static bool s_fake_scene_ready;
+static uint16_t s_fake_scene[480 * 480];
+
+static uint16_t rgb565(int r, int g, int b)
+{
+    if (r < 0) r = 0; if (r > 255) r = 255;
+    if (g < 0) g = 0; if (g > 255) g = 255;
+    if (b < 0) b = 0; if (b > 255) b = 255;
+    return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
+static void fake_scene_build(void)
+{
+    if (s_fake_scene_ready) return;
+    for (int y = 0; y < 480; y++) {
+        for (int x = 0; x < 480; x++) {
+            uint16_t c;
+            int horizon = 276;
+            if (y < horizon) {
+                float t = (float)y / (float)horizon;
+                int r = (int)(72 + t * 176);
+                int g = (int)(146 + t * 78);
+                int b = (int)(230 - t * 62);
+                double dx = x - 356, dy = y - 108;
+                double d = sqrt(dx * dx + dy * dy);
+                if (d < 62) {
+                    float k = d < 50 ? 1.0f : (float)((62 - d) / 12.0);
+                    r = (int)(r + (255 - r) * k);
+                    g = (int)(g + (244 - g) * k);
+                    b = (int)(b + (196 - b) * k);
+                }
+                c = rgb565(r, g, b);
+            } else {
+                int h1 = 300 + (int)(22 * sin(x / 52.0)) + (int)(9 * sin(x / 17.0));
+                int h2 = 334 + (int)(18 * sin(x / 37.0 + 1.2)) + (int)(8 * sin(x / 13.0));
+                if (y < h1) {
+                    c = rgb565(74, 128, 112);
+                } else if (y < h2) {
+                    int t = (y - h1) * 2;
+                    c = rgb565(52 + t, 108 + t, 86 + t);
+                } else {
+                    int t = (y - h2) / 2;
+                    c = rgb565(38 + t, 82 + t, 58 + t);
+                }
+            }
+            s_fake_scene[y * 480 + x] = c;
+        }
+    }
+    s_fake_scene_ready = true;
+}
+
+static const ed_camera_status_t *host_camera_status(void) { return &s_fake_cam; }
+static int host_camera_start(void)
+{
+    memset(&s_fake_cam, 0, sizeof(s_fake_cam));
+    s_fake_cam.available = true;
+    s_fake_cam.streaming = true;
+    s_fake_cam.preview_on = true;
+    s_fake_cam.width = 1024;
+    s_fake_cam.height = 768;
+    s_fake_cam.fps = 25;
+    snprintf(s_fake_cam.sensor, sizeof(s_fake_cam.sensor), "OV3640");
+    snprintf(s_fake_cam.message, sizeof(s_fake_cam.message), "预览中");
+    s_fake_cam.frame_seq++;
+    return 0;
+}
+static void host_camera_stop(void)
+{
+    s_fake_cam.streaming = false;
+    s_fake_cam.available = false;
+    s_fake_cam.preview_on = false;
+    snprintf(s_fake_cam.message, sizeof(s_fake_cam.message), "摄像头已关闭");
+    s_fake_cam.frame_seq++;
+}
+static int host_camera_capture(void)
+{
+    if (!s_fake_cam.streaming || s_fake_cam.capturing) return -1;
+    if (s_fake_cam.photo_count < 64) s_fake_cam.photo_count++;
+    snprintf(s_fake_cam.last_photo, sizeof(s_fake_cam.last_photo), "%04d.jpg", s_fake_cam.photo_count);
+    snprintf(s_fake_cam.message, sizeof(s_fake_cam.message), "照片已保存");
+    s_fake_cam.frame_seq++;
+    return 0;
+}
+static void host_camera_set_flash(bool on) { s_fake_cam.flash = on; s_fake_cam.frame_seq++; }
+static void host_camera_set_flip(bool flip) { s_fake_cam.flip = flip; s_fake_cam.frame_seq++; }
+static void host_camera_set_preview(bool on) { s_fake_cam.preview_on = on; }
+static bool host_camera_get_preview(uint16_t *dst, int dst_w, int dst_h, int src_y)
+{
+    if (!dst || dst_w != 480 || dst_h <= 0 || src_y < 0 || src_y + dst_h > 480 || !s_fake_cam.streaming) return false;
+    fake_scene_build();
+    for (int r = 0; r < dst_h; r++) {
+        memcpy(dst + r * dst_w, s_fake_scene + (src_y + r) * 480, 480 * sizeof(uint16_t));
+    }
+    return true;
+}
+static bool host_camera_photo_info(int index, char *name, int namesz, int *size)
+{
+    if (index < 0 || index >= s_fake_cam.photo_count) return false;
+    if (name && namesz > 0) snprintf(name, (size_t)namesz, "%04d.jpg", index + 1);
+    if (size) *size = 45 * 1024 + index * 2048;
+    return true;
+}
+static bool host_camera_load_photo(int index, uint16_t *dst, int w, int h)
+{
+    if (index < 0 || index >= s_fake_cam.photo_count || !dst || w != 480 || h != 480) return false;
+    fake_scene_build();
+    for (int i = 0; i < 480 * 480; i++) {
+        uint16_t c = s_fake_scene[i];
+        int r = ((c >> 11) & 31) * 255 / 31;
+        int g = ((c >> 5) & 63) * 255 / 63;
+        int b = (c & 31) * 255 / 31;
+        dst[i] = rgb565((r * 3 + 60) / 4, (g * 3 + 30) / 4, b * 3 / 4);
+    }
+    return true;
+}
+static bool host_camera_delete_photo(int index)
+{
+    if (index < 0 || index >= s_fake_cam.photo_count) return false;
+    s_fake_cam.photo_count--;
+    if (s_fake_cam.photo_count > 0) {
+        snprintf(s_fake_cam.last_photo, sizeof(s_fake_cam.last_photo), "%04d.jpg", s_fake_cam.photo_count);
+    } else {
+        s_fake_cam.last_photo[0] = 0;
+    }
+    s_fake_cam.frame_seq++;
+    return true;
+}
+
 static void write_demo_cfg(void)
 {
     mkdir("host_data");
@@ -364,7 +502,7 @@ int main(int argc, char **argv)
 
     write_demo_cfg();
 
-    size_t l16 = 0, l20 = 0, l24 = 0, li = 0, la = 0;
+    size_t l16 = 0, l20 = 0, l24 = 0, li = 0, la = 0, lp = 0;
     ed_assets_t assets = {0};
     assets.font16 = load_file(asset_dir, "font16.bin", &l16);
     assets.font16_len = l16;
@@ -376,6 +514,8 @@ int main(int argc, char **argv)
     assets.icons_len = li;
     assets.appicons = load_file(asset_dir, "app_icons.bin", &la);
     assets.appicons_len = la;
+    assets.pinyin = load_file(asset_dir, "pinyin.bin", &lp);
+    assets.pinyin_len = lp;
 
     memset(&ed_sys, 0, sizeof(ed_sys));
     snprintf(ed_sys.data_dir, sizeof(ed_sys.data_dir), "host_data");
@@ -408,6 +548,17 @@ int main(int argc, char **argv)
     ed_sys.storage_info = host_storage;
     ed_sys.restart = host_restart;
     ed_sys.take_request = host_take_request;
+    ed_sys.camera_status = host_camera_status;
+    ed_sys.camera_start = host_camera_start;
+    ed_sys.camera_stop = host_camera_stop;
+    ed_sys.camera_capture = host_camera_capture;
+    ed_sys.camera_set_flash = host_camera_set_flash;
+    ed_sys.camera_set_flip = host_camera_set_flip;
+    ed_sys.camera_set_preview = host_camera_set_preview;
+    ed_sys.camera_get_preview = host_camera_get_preview;
+    ed_sys.camera_photo_info = host_camera_photo_info;
+    ed_sys.camera_load_photo = host_camera_load_photo;
+    ed_sys.camera_delete_photo = host_camera_delete_photo;
 
     ed_ensure_dirs();
     ed_assets_init(&assets);
@@ -479,7 +630,14 @@ int main(int argc, char **argv)
     ed_ui_launch("fanqie", ed_apps_find("com.dragon.read"), NULL);
     tap(240, 410); /* store tab */
     shot("20_fq_store");
-    tap(220, 121); /* search box */
+    tap(220, 121); /* search box opens on-device pinyin keyboard */
+    shot("45_fq_search_keyboard");
+    tap(194, 279); /* f */
+    tap(56, 279);  /* a */
+    tap(271, 331); /* n */
+    shot("46_fq_search_pinyin");
+    tap(91, 165);  /* select first candidate */
+    ed_ui_key_back(); /* close keyboard */
     shot("21_fq_search");
     tap(64, 215); /* hot keyword: 十日终焉 */
     pump_net();
@@ -588,6 +746,28 @@ int main(int argc, char **argv)
     shot("33_hardware_sensors");
     drag(240, 380, 240, 100, 10);
     shot("34_hardware_io");
+    ed_ui_home();
+
+    /* left-slot camera module */
+    ed_ui_launch("camera", NULL, NULL);
+    tick_ms(80);
+    shot("41_camera_preview");
+    tap(402, 72); /* front -> rear */
+    tick_ms(120);
+    shot("47_camera_rear");
+    tap(402, 72); /* rear -> front */
+    tick_ms(120);
+    tap(240, 392); /* shutter */
+    tick_ms(120);
+    shot("42_camera_captured");
+    tap(72, 392); /* open gallery */
+    tick_ms(100);
+    shot("43_camera_gallery");
+    tap(428, 72); /* delete confirm */
+    shot("44_camera_delete_confirm");
+    tap(162, 272); /* cancel */
+    ed_ui_key_back(); /* gallery -> preview */
+    ed_ui_key_back(); /* leave camera */
     ed_ui_home();
 
     /* Android-style settings subpages */

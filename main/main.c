@@ -11,6 +11,7 @@
 #include "driver/spi_master.h"
 #include "ed_apps.h"
 #include "ed_assets.h"
+#include "ed_camera.h"
 #include "ed_hw.h"
 #include "ed_online.h"
 #include "ed_sys.h"
@@ -34,6 +35,7 @@ extern const uint8_t _binary_font20_bin_start[], _binary_font20_bin_end[];
 extern const uint8_t _binary_font24_bin_start[], _binary_font24_bin_end[];
 extern const uint8_t _binary_ui_icons_bin_start[], _binary_ui_icons_bin_end[];
 extern const uint8_t _binary_app_icons_bin_start[], _binary_app_icons_bin_end[];
+extern const uint8_t _binary_pinyin_bin_start[], _binary_pinyin_bin_end[];
 extern const uint8_t _binary_local_book_txt_start[], _binary_local_book_txt_end[];
 
 static const char *const BUILTIN_BOOK_NAME = "崩铁：花会盛开，你会找到我 作者：云观海的上官星.txt";
@@ -45,6 +47,7 @@ static uint16_t *s_fb;
 static uint16_t *s_flush_buf;
 static ed_canvas_t s_canvas;
 static SemaphoreHandle_t s_flush_sem;
+static bool s_flush_inflight;
 
 static bool IRAM_ATTR flush_done_cb(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *edata, void *ctx)
 {
@@ -155,50 +158,90 @@ static void app_brightness_set(int pct)
     esp_lcd_panel_co5300_set_brightness(s_panel, (uint8_t)pct);
 }
 
+static void panel_flush_wait(void)
+{
+    if (!s_flush_inflight) return;
+    if (s_flush_sem && xSemaphoreTake(s_flush_sem, pdMS_TO_TICKS(300)) != pdTRUE) {
+        static int twarns;
+        if (twarns++ < 3) ESP_LOGW(TAG, "flush completion timeout");
+    }
+    s_flush_inflight = false;
+}
+
 static void panel_flush(void)
 {
     if (!s_panel || !s_fb || !s_flush_buf) return;
+    /* 等上一帧 QSPI DMA 完成后再复用 flush 缓冲；渲染与上一帧传输可重叠 */
+    panel_flush_wait();
     const uint32_t n = ED_SCREEN_W * ED_SCREEN_H;
-    for (uint32_t i = 0; i < n; i++) {
-        uint16_t v = s_fb[i];
-        s_flush_buf[i] = (uint16_t)((v >> 8) | (v << 8));
+    if ((((uintptr_t)s_fb | (uintptr_t)s_flush_buf) & 7U) == 0) {
+        const uint64_t mask_lo = 0x00FF00FF00FF00FFULL;
+        const uint64_t mask_hi = 0xFF00FF00FF00FF00ULL;
+        const uint64_t *src = (const uint64_t *)s_fb;
+        uint64_t *dst = (uint64_t *)s_flush_buf;
+        uint32_t quads = n >> 2;
+        while (quads-- > 0) {
+            uint64_t v = *src++;
+            *dst++ = ((v & mask_lo) << 8) | ((v & mask_hi) >> 8);
+        }
+        for (uint32_t i = (n & ~3U); i < n; i++) {
+            uint16_t v = s_fb[i];
+            s_flush_buf[i] = (uint16_t)((v >> 8) | (v << 8));
+        }
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            uint16_t v = s_fb[i];
+            s_flush_buf[i] = (uint16_t)((v >> 8) | (v << 8));
+        }
     }
-    if (s_flush_sem) xSemaphoreTake(s_flush_sem, 0);
     esp_err_t ret = esp_lcd_panel_draw_bitmap(s_panel, 0, 0, ED_SCREEN_W, ED_SCREEN_H, s_flush_buf);
     if (ret != ESP_OK) {
         static int warns;
         if (warns++ < 3) ESP_LOGW(TAG, "draw_bitmap failed: %s", esp_err_to_name(ret));
         return;
     }
-    if (s_flush_sem && xSemaphoreTake(s_flush_sem, pdMS_TO_TICKS(300)) != pdTRUE) {
-        static int twarns;
-        if (twarns++ < 3) ESP_LOGW(TAG, "flush completion timeout");
+    s_flush_inflight = true;
+    if (!s_flush_sem) {
+        s_flush_inflight = false;
     }
 }
 
 static void cb_get_clock(char *buf, int bufsz)
 {
+    static time_t cached_sec = -1;
+    static char cached[8] = "--:--";
     time_t now = time(NULL);
-    struct tm tm;
-    localtime_r(&now, &tm);
-    if (tm.tm_year + 1900 < 2024) {
-        snprintf(buf, bufsz, "--:--");
-    } else {
-        strftime(buf, bufsz, "%H:%M", &tm);
+    if (now != cached_sec) {
+        cached_sec = now;
+        struct tm tm;
+        localtime_r(&now, &tm);
+        if (tm.tm_year + 1900 < 2024) {
+            snprintf(cached, sizeof(cached), "--:--");
+        } else {
+            strftime(cached, sizeof(cached), "%H:%M", &tm);
+        }
     }
+    snprintf(buf, bufsz, "%s", cached);
 }
 
 static void cb_get_date(char *buf, int bufsz)
 {
+    static time_t cached_min = (time_t)-1;
+    static char cached[48] = "ESP-Droid 兼容系统";
     time_t now = time(NULL);
-    struct tm tm;
-    localtime_r(&now, &tm);
-    if (tm.tm_year + 1900 < 2024) {
-        snprintf(buf, bufsz, "ESP-Droid 兼容系统");
-    } else {
-        static const char *wd[7] = {"日", "一", "二", "三", "四", "五", "六"};
-        snprintf(buf, bufsz, "%d月%d日 周%s", tm.tm_mon + 1, tm.tm_mday, wd[tm.tm_wday % 7]);
+    time_t minute = now / 60;
+    if (minute != cached_min) {
+        cached_min = minute;
+        struct tm tm;
+        localtime_r(&now, &tm);
+        if (tm.tm_year + 1900 < 2024) {
+            snprintf(cached, sizeof(cached), "ESP-Droid 兼容系统");
+        } else {
+            static const char *wd[7] = {"日", "一", "二", "三", "四", "五", "六"};
+            snprintf(cached, sizeof(cached), "%d月%d日 周%s", tm.tm_mon + 1, tm.tm_mday, wd[tm.tm_wday % 7]);
+        }
     }
+    snprintf(buf, bufsz, "%s", cached);
 }
 
 static void cb_set_brightness(int pct)
@@ -249,6 +292,8 @@ static int cb_volume(int pct)
 
 static void cb_power_off(void)
 {
+    ed_camera_stop();
+    panel_flush_wait();
     ed_hw_power_off();
 }
 
@@ -317,6 +362,8 @@ static int cb_storage_info(uint64_t *total, uint64_t *used)
 
 static void cb_restart(void)
 {
+    ed_camera_stop();
+    panel_flush_wait();
     vTaskDelay(pdMS_TO_TICKS(150));
     esp_restart();
 }
@@ -521,6 +568,17 @@ static void setup_sys(void)
     ed_sys.storage_info = cb_storage_info;
     ed_sys.restart = cb_restart;
     ed_sys.take_request = cb_take_request;
+    ed_sys.camera_status = ed_camera_status;
+    ed_sys.camera_start = ed_camera_start;
+    ed_sys.camera_stop = ed_camera_stop;
+    ed_sys.camera_capture = ed_camera_capture;
+    ed_sys.camera_set_flash = ed_camera_set_flash;
+    ed_sys.camera_set_flip = ed_camera_set_flip;
+    ed_sys.camera_set_preview = ed_camera_set_preview;
+    ed_sys.camera_get_preview = ed_camera_get_preview;
+    ed_sys.camera_photo_info = ed_camera_photo_info;
+    ed_sys.camera_load_photo = ed_camera_load_photo;
+    ed_sys.camera_delete_photo = ed_camera_delete_photo;
 }
 
 void app_main(void)
@@ -579,6 +637,8 @@ void app_main(void)
         .icons_len = (size_t)(_binary_ui_icons_bin_end - _binary_ui_icons_bin_start),
         .appicons = _binary_app_icons_bin_start,
         .appicons_len = (size_t)(_binary_app_icons_bin_end - _binary_app_icons_bin_start),
+        .pinyin = _binary_pinyin_bin_start,
+        .pinyin_len = (size_t)(_binary_pinyin_bin_end - _binary_pinyin_bin_start),
     };
     if (!ed_assets_init(&assets)) {
         ESP_LOGE(TAG, "asset init failed");
@@ -603,6 +663,7 @@ void app_main(void)
     char pref_path[160];
     ed_path_join(pref_path, sizeof(pref_path), ed_sys.data_dir, "prefs.txt");
     ed_prefs_init(pref_path);
+    ed_camera_init();
     ed_online_init();
     ESP_LOGI(TAG, "heap before wifi: internal free=%u largest=%u, psram free=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -615,11 +676,16 @@ void app_main(void)
     ed_apps_init();
     buttons_init();
     boot_show(82, "正在加载应用…");
-    vTaskDelay(pdMS_TO_TICKS(180));
+    vTaskDelay(pdMS_TO_TICKS(80));
 
     ed_ui_init();
+    ESP_LOGI(TAG, "heap after boot: internal free=%u largest=%u, psram free=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
     boot_show(100, "准备就绪");
-    vTaskDelay(pdMS_TO_TICKS(220));
+    vTaskDelay(pdMS_TO_TICKS(120));
     ed_ui_invalidate();
     esp_err_t iris_err = esp_iris_start();
     if (iris_err != ESP_OK) {
@@ -627,6 +693,7 @@ void app_main(void)
     }
 
     TickType_t last = xTaskGetTickCount();
+    TickType_t last_touch_poll = 0;
     while (1) {
         char req_name[96];
         int req_kind = 0;
@@ -634,7 +701,11 @@ void app_main(void)
             if (req_kind == 1) ed_ui_request_install(req_name);
             else if (req_kind == 3) ed_ui_request_web_search(req_name);
         }
-        poll_touch();
+        TickType_t touch_now = xTaskGetTickCount();
+        if (touch_now - last_touch_poll >= pdMS_TO_TICKS(4)) {
+            poll_touch();
+            last_touch_poll = touch_now;
+        }
         poll_buttons();
         ed_hw_tick();
         TickType_t now = xTaskGetTickCount();
@@ -661,6 +732,6 @@ void app_main(void)
             panel_flush();
             ed_ui_process_pending_web_search();
         }
-        vTaskDelay(pdMS_TO_TICKS(15));
+        vTaskDelay(pdMS_TO_TICKS(2));
     }
 }

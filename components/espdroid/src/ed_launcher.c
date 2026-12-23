@@ -11,6 +11,7 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 #endif
 #ifndef EXT_RAM_BSS_ATTR
 #define EXT_RAM_BSS_ATTR
@@ -24,7 +25,7 @@ typedef struct {
     char package[96];
     char icon_name[16];
     bool has_custom_icon;
-    uint8_t custom_icon[ED_ICON_BYTES];
+    uint8_t *custom_icon;
     bool has_app;
     ed_app_t app;
 } launcher_item_t;
@@ -42,6 +43,26 @@ static int s_count;
 static int s_pressed = -1; /* 0..count-1 items, 100 = continue widget */
 static int s_down_x, s_down_y;
 static uint32_t s_anim_ms = 220;
+
+static uint8_t *launcher_icon_alloc(void)
+{
+#ifdef ESP_PLATFORM
+    uint8_t *p = (uint8_t *)heap_caps_malloc(ED_ICON_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : (uint8_t *)malloc(ED_ICON_BYTES);
+#else
+    return (uint8_t *)malloc(ED_ICON_BYTES);
+#endif
+}
+
+static void launcher_icon_free(uint8_t *p)
+{
+    if (!p) return;
+#ifdef ESP_PLATFORM
+    heap_caps_free(p);
+#else
+    free(p);
+#endif
+}
 
 static void draw_centered_ellipsis(ed_canvas_t *cv, int cx, int y, const ed_font_t *f, ed_color_t color,
                                    const char *s, int maxw)
@@ -99,6 +120,13 @@ static void get_continue_info(cont_info_t *c)
 
 void ed_ui_launcher_refresh(void)
 {
+    for (int i = 0; i < LAUNCHER_MAX; i++) {
+        if (s_items[i].custom_icon) {
+            launcher_icon_free(s_items[i].custom_icon);
+            s_items[i].custom_icon = NULL;
+        }
+        s_items[i].has_custom_icon = false;
+    }
     s_count = 0;
     int apps = ed_apps_count();
     for (int i = 0; i < apps && s_count < LAUNCHER_MAX - 3; i++) {
@@ -113,16 +141,24 @@ void ed_ui_launcher_refresh(void)
         bool fanqie = a->executor[0] && strcmp(a->executor, "fanqie") == 0;
         snprintf(it->ui_id, sizeof(it->ui_id), "%s", fanqie ? "fanqie" : "unsupported");
         snprintf(it->icon_name, sizeof(it->icon_name), "%s", fanqie ? "tomato" : "apk");
-        if (a->has_icon && ed_apps_load_icon(a->package, it->custom_icon)) {
-            it->has_custom_icon = true;
+        if (a->has_icon) {
+            it->custom_icon = launcher_icon_alloc();
+            if (it->custom_icon && ed_apps_load_icon(a->package, it->custom_icon)) {
+                it->has_custom_icon = true;
+            } else {
+                launcher_icon_free(it->custom_icon);
+                it->custom_icon = NULL;
+            }
         }
         s_count++;
     }
     static const struct { const char *id, *label, *icon; } builtins[] = {
         {"manager", "应用管理", "manager"},
+        {"camera", "相机", "camera"},
         {"settings", "设置", "settings"},
     };
-    for (int i = 0; i < 2 && s_count < LAUNCHER_MAX; i++) {
+    const int builtin_count = (int)(sizeof(builtins) / sizeof(builtins[0]));
+    for (int i = 0; i < builtin_count && s_count < LAUNCHER_MAX; i++) {
         launcher_item_t *it = &s_items[s_count++];
         memset(it, 0, sizeof(*it));
         snprintf(it->ui_id, sizeof(it->ui_id), "%s", builtins[i].id);
@@ -265,7 +301,7 @@ void ed_ui_launcher_draw(ed_canvas_t *cv)
         int sz = pressed ? 58 : 62;
         int off = (62 - sz) / 2;
         ed_fill_round_rect_a(cv, cx - 31 + off, iy + 3 + off, sz, sz, 16, ed_rgb(0x000000), 70);
-        if (it->has_custom_icon) {
+        if (it->has_custom_icon && it->custom_icon) {
             ed_appicon_draw_raw(cv, it->custom_icon, cx - 31 + off, iy + off, sz);
         } else {
             ed_appicon_draw(cv, it->icon_name, cx - 31 + off, iy + off, sz);

@@ -14,7 +14,8 @@
 #define COL_ACCENT 0xFF6B3D
 
 static const ed_app_ui_t *const s_ui_list[] = {
-    &ed_ui_fanqie, &ed_ui_manager, &ed_ui_wireless, &ed_ui_settings, &ed_ui_hardware, &ed_ui_unsupported,
+    &ed_ui_fanqie, &ed_ui_manager, &ed_ui_wireless, &ed_ui_settings, &ed_ui_hardware,
+    &ed_ui_camera, &ed_ui_unsupported,
 };
 
 static const ed_app_ui_t *s_cur_ui;
@@ -476,11 +477,16 @@ void ed_ui_touch(int x, int y, int phase)
 
 void ed_ui_tick(uint32_t dt_ms)
 {
+    static uint32_t clock_accum;
     s_anim_ms += dt_ms;
-    time_t now = time(NULL);
-    if (now != s_last_clock_sec) {
-        s_last_clock_sec = now;
-        s_dirty = true;
+    clock_accum += dt_ms;
+    if (clock_accum >= 200) {
+        clock_accum = 0;
+        time_t now = time(NULL);
+        if (now != s_last_clock_sec) {
+            s_last_clock_sec = now;
+            s_dirty = true;
+        }
     }
     if (s_toast[0]) {
         if (s_toast_ms <= dt_ms) {
@@ -564,6 +570,7 @@ static void draw_recents(ed_canvas_t *cv)
         else if (strcmp(s_recents[i].ui_id, "manager") == 0) icon = "manager";
         else if (strcmp(s_recents[i].ui_id, "wireless") == 0) icon = "wireless";
         else if (strcmp(s_recents[i].ui_id, "settings") == 0) icon = "settings";
+        else if (strcmp(s_recents[i].ui_id, "camera") == 0) icon = "camera";
         ed_appicon_draw(cv, icon, 36, cy + 11, 44);
         const char *label = s_recents[i].label[0] ? s_recents[i].label : s_recents[i].ui_id;
         ed_text_draw_ellipsis(cv, 94, cy + 8, f20, ed_rgb(0xFFFFFF), label, 330);
@@ -624,7 +631,7 @@ static void draw_busy(ed_canvas_t *cv)
 void ed_ui_render(ed_canvas_t *cv)
 {
     ed_canvas_reset_clip(cv);
-    ed_fill(cv, ed_rgb(0x1B1B22));
+    /* 各屏自行完整绘制内容区，状态栏/导航栏也各自铺底，避免每帧重复全屏清屏 */
     ed_canvas_set_clip(cv, 0, ED_CONTENT_Y, ED_SCREEN_W, ED_CONTENT_H);
     if (s_recents_open) {
         draw_recents(cv);

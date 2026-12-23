@@ -38,6 +38,7 @@ static bool s_cat_has_more;
 static int s_cat_next_page;
 
 static char *s_text_buf;
+static int s_text_cap;
 static char s_title_buf[140];
 static char s_cookie[1100];
 
@@ -347,12 +348,12 @@ bool ed_online_search(const char *keyword)
     int len = 0;
     char *body = ed_sys.http_get ? ed_sys.http_get(url, &len, 12000) : NULL;
     if (!body || len <= 0) {
-        free(body);
+        /* body 为 http_get 内部复用缓冲，不在此释放 */
         set_error("搜索请求失败，请检查网络连接");
         return false;
     }
     json_t *root = json_parse(body, len);
-    free(body);
+
     if (!root) {
         set_error("搜索返回数据异常");
         return false;
@@ -481,6 +482,9 @@ bool ed_online_select(const char *id)
     s_cat_loaded = 0;
     s_cat_has_more = false;
     s_cat_next_page = 1;
+    free(s_text_buf);
+    s_text_buf = NULL;
+    s_text_cap = 0;
     s_cur = s_shelf[idx];
     s_has_cur = true;
     load_catalog_cache(s_cur.id);
@@ -535,12 +539,12 @@ bool ed_online_fetch_catalog_page(int page)
     int len = 0;
     char *body = ed_sys.http_get ? ed_sys.http_get(url, &len, 12000) : NULL;
     if (!body || len <= 0) {
-        free(body);
+        /* body 为 http_get 内部复用缓冲，不在此释放 */
         set_error("目录加载失败，请检查网络连接");
         return false;
     }
     json_t *root = json_parse(body, len);
-    free(body);
+
     if (!root) {
         set_error("目录返回数据异常");
         return false;
@@ -593,38 +597,68 @@ static void cache_name(const char *id, int chapter, char *out, int outsz)
     snprintf(out, outsz, "%s_%d.txt", id, chapter);
 }
 
+/* 章节正文缓冲按容量复用，避免每章 realloc 收缩/移动造成碎片 */
+static bool ensure_text_cap(size_t need)
+{
+    if (need <= (size_t)s_text_cap) return true;
+    int ncap = s_text_cap ? s_text_cap : 8192;
+    while ((size_t)ncap < need) {
+        if (ncap > (1 << 29)) return false;
+        ncap *= 2;
+    }
+    char *nb = (char *)realloc(s_text_buf, (size_t)ncap);
+    if (!nb) return false;
+    s_text_buf = nb;
+    s_text_cap = ncap;
+    return true;
+}
+
+static bool set_text_buf(const char *text, size_t tlen)
+{
+    if (!ensure_text_cap(tlen + 1)) return false;
+    memcpy(s_text_buf, text, tlen + 1);
+    return true;
+}
+
 bool ed_online_load_chapter_cached(const char *id, int chapter)
 {
     if (!id || !id[0] || chapter < 0) return false;
     char name[64], path[220];
     cache_name(id, chapter, name, sizeof(name));
     path_in_dir(path, sizeof(path), name);
-    int len = 0;
-    char *data = read_all(path, &len);
-    if (!data) return false;
-    char *nl = strchr(data, '\n');
-    char title[140];
-    const char *text = data;
-    if (nl) {
-        int tl = (int)(nl - data);
-        if (tl > (int)sizeof(title) - 1) tl = (int)sizeof(title) - 1;
-        memcpy(title, data, (size_t)tl);
-        title[tl] = 0;
-        trim_field(title, &tl);
-        snprintf(s_title_buf, sizeof(s_title_buf), "%s", title);
-        text = nl + 1;
-    } else {
-        snprintf(s_title_buf, sizeof(s_title_buf), "第 %d 章", chapter + 1);
-    }
-    size_t tlen = strlen(text);
-    char *nb = (char *)realloc(s_text_buf, tlen + 1);
-    if (!nb) {
-        free(data);
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char line[256];
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
         return false;
     }
-    s_text_buf = nb;
-    memcpy(s_text_buf, text, tlen + 1);
-    free(data);
+    size_t ll = strlen(line);
+    bool has_title = (ll > 0 && line[ll - 1] == '\n');
+    long rest_len = 0;
+    if (has_title) {
+        while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
+        int tl = (int)ll;
+        trim_field(line, &tl);
+        snprintf(s_title_buf, sizeof(s_title_buf), "%s", line);
+        long cur = ftell(f);
+        fseek(f, 0, SEEK_END);
+        long end = ftell(f);
+        rest_len = end - cur;
+        fseek(f, cur, SEEK_SET);
+    } else {
+        snprintf(s_title_buf, sizeof(s_title_buf), "第 %d 章", chapter + 1);
+        fseek(f, 0, SEEK_END);
+        rest_len = ftell(f);
+        fseek(f, 0, SEEK_SET);
+    }
+    if (rest_len < 0 || !ensure_text_cap((size_t)rest_len + 1)) {
+        fclose(f);
+        return false;
+    }
+    size_t got = fread(s_text_buf, 1, (size_t)rest_len, f);
+    fclose(f);
+    s_text_buf[got] = 0;
     return true;
 }
 
@@ -652,12 +686,12 @@ bool ed_online_load_chapter(const char *id, int chapter)
     int len = 0;
     char *body = ed_sys.http_get ? ed_sys.http_get(url, &len, 15000) : NULL;
     if (!body || len <= 0) {
-        free(body);
+        /* body 为 http_get 内部复用缓冲，不在此释放 */
         set_error("章节加载失败，请检查网络连接");
         return false;
     }
     json_t *root = json_parse(body, len);
-    free(body);
+
     if (!root) {
         set_error("章节返回数据异常");
         return false;
@@ -675,14 +709,11 @@ bool ed_online_load_chapter(const char *id, int chapter)
     copy_field(title, sizeof(title), json_str(json_get(chobj, "title")));
     if (!title[0]) snprintf(title, sizeof(title), "第 %d 章", chapter + 1);
     size_t tlen = strlen(text);
-    char *nb = (char *)realloc(s_text_buf, tlen + 1);
-    if (!nb) {
+    if (!set_text_buf(text, tlen)) {
         json_free(root);
         set_error("内存不足，无法打开本章");
         return false;
     }
-    s_text_buf = nb;
-    memcpy(s_text_buf, text, tlen + 1);
     snprintf(s_title_buf, sizeof(s_title_buf), "%s", title);
     /* write cache: title line + text */
     char name[64], path[220];

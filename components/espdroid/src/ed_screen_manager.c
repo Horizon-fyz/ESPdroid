@@ -14,6 +14,7 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 #endif
 #ifndef EXT_RAM_BSS_ATTR
 #define EXT_RAM_BSS_ATTR
@@ -38,10 +39,34 @@ typedef struct {
     char files[M_FILE_MAX][96];
     int file_sizes[M_FILE_MAX];
     int gen;
-    uint8_t icon_buf[ED_ICON_BYTES];
+    uint8_t *icon_buf;
 } mgr_state_t;
 
 static EXT_RAM_BSS_ATTR mgr_state_t m;
+
+static uint8_t *mgr_icon_ensure(void)
+{
+    if (!m.icon_buf) {
+#ifdef ESP_PLATFORM
+        m.icon_buf = (uint8_t *)heap_caps_malloc(ED_ICON_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+        m.icon_buf = (uint8_t *)malloc(ED_ICON_BYTES);
+#endif
+    }
+    return m.icon_buf;
+}
+
+static void manager_exit(void)
+{
+    if (m.icon_buf) {
+#ifdef ESP_PLATFORM
+        heap_caps_free(m.icon_buf);
+#else
+        free(m.icon_buf);
+#endif
+        m.icon_buf = NULL;
+    }
+}
 
 static const ed_font_t *mf16(void) { return ed_font_get(16); }
 static const ed_font_t *mf20(void) { return ed_font_get(20); }
@@ -157,8 +182,9 @@ static void draw_list(ed_canvas_t *cv)
         const ed_app_t *a = ed_apps_get(i);
         if (!a) continue;
         ed_fill_round_rect(cv, 16, y, 448, 76, 16, ed_rgb(M_CARD));
-        if (a->has_icon && ed_apps_load_icon(a->package, m.icon_buf)) {
-            ed_appicon_draw_raw(cv, m.icon_buf, 28, y + 12, 52);
+        uint8_t *ib = a->has_icon ? mgr_icon_ensure() : NULL;
+        if (ib && ed_apps_load_icon(a->package, ib)) {
+            ed_appicon_draw_raw(cv, ib, 28, y + 12, 52);
         } else {
             ed_appicon_draw(cv, a->executor[0] && strcmp(a->executor, "fanqie") == 0 ? "tomato" : "apk",
                             28, y + 12, 52);
@@ -207,8 +233,9 @@ static void draw_detail(ed_canvas_t *cv)
     int base = M_HEADER_BOTTOM - m.scroll;
     int y = base + 10;
     ed_fill_round_rect(cv, 16, y, 448, 168, 20, ed_rgb(M_CARD));
-    if (a->has_icon && ed_apps_load_icon(a->package, m.icon_buf)) {
-        ed_appicon_draw_raw(cv, m.icon_buf, 36, y + 26, 76);
+    uint8_t *ib = a->has_icon ? mgr_icon_ensure() : NULL;
+    if (ib && ed_apps_load_icon(a->package, ib)) {
+        ed_appicon_draw_raw(cv, ib, 36, y + 26, 76);
     } else {
         ed_appicon_draw(cv, a->executor[0] && strcmp(a->executor, "fanqie") == 0 ? "tomato" : "apk",
                         36, y + 26, 76);
@@ -415,7 +442,7 @@ static bool manager_back(void)
 const ed_app_ui_t ed_ui_manager = {
     .id = "manager",
     .enter = manager_enter,
-    .exit = NULL,
+    .exit = manager_exit,
     .draw = manager_draw,
     .touch = manager_touch,
     .tick = manager_tick,

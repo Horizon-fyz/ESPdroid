@@ -19,6 +19,8 @@ typedef struct {
     size_t icons_len;
     const uint8_t *appicons;
     size_t appicons_len;
+    const uint8_t *pinyin;
+    size_t pinyin_len;
 } ed_assets_t;
 
 bool ed_assets_init(const ed_assets_t *a);

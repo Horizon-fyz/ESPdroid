@@ -264,6 +264,32 @@ def icon_lock(d, fill=255):
     rrect(d, 11.1, 15.4, 12.9, 18.8, 0.5, fill=0)
 
 
+def icon_camera(d, fill=255):
+    rrect(d, 2.8, 7.2, 21.2, 19.2, 3.0, fill)
+    polygon(d, [(8.2, 7.2), (9.8, 4.8), (14.2, 4.8), (15.8, 7.2)], fill)
+    circle(d, 12, 13.2, 3.6, fill=0)
+    circle(d, 12, 13.2, 1.9, fill)
+    circle(d, 18.4, 9.8, 0.8, fill=0)
+
+
+def icon_flash(d, fill=255):
+    polygon(d, [(13.2, 2.8), (5.6, 13.4), (10.8, 13.4), (9.4, 21.2), (18.4, 10.0), (12.8, 10.0)], fill)
+
+
+def icon_flip(d, fill=255):
+    arc(d, 12, 12, 7.4, 200, 340, 2.0, fill)
+    polygon(d, [(20.2, 8.0), (21.6, 12.2), (17.4, 11.4)], fill)
+    arc(d, 12, 12, 7.4, 20, 160, 2.0, fill)
+    polygon(d, [(3.8, 16.0), (2.4, 11.8), (6.6, 12.6)], fill)
+
+
+def icon_gallery(d, fill=255):
+    rrect(d, 3.0, 5.2, 21.0, 19.2, 3.2, fill)
+    rrect(d, 5.4, 7.8, 18.6, 16.8, 1.8, fill=0)
+    circle(d, 9.2, 10.4, 1.3, fill)
+    line(d, [(6.4, 15.8), (10.0, 11.8), (13.0, 14.6), (15.8, 12.2), (17.8, 15.8)], 1.5, fill, round_caps=False)
+
+
 ICONS = {
     "back": icon_back, "arrow_left": icon_arrow_left, "arrow_right": icon_arrow_right,
     "home": icon_home, "home_outline": icon_home_outline, "recents": icon_recents,
@@ -275,7 +301,8 @@ ICONS = {
     "download": icon_download, "upload": icon_upload, "more": icon_more,
     "bookmark": icon_bookmark, "gear": icon_gear, "book": icon_book,
     "catalog": icon_catalog, "dot": icon_circle_dot, "eye": icon_eye, "user": icon_user,
-    "lock": icon_lock,
+    "lock": icon_lock, "camera": icon_camera, "flash": icon_flash, "flip": icon_flip,
+    "gallery": icon_gallery,
 }
 
 
@@ -430,12 +457,30 @@ def make_apk(size=384):
     return img
 
 
+def make_camera(size=384):
+    img = app_icon_base(size, 0x4A7A8C, 0x1E3542)
+    d = ImageDraw.Draw(img)
+    s = size / 384.0
+    w = (255, 255, 255, 255)
+    # camera body + top bump
+    d.rounded_rectangle((66 * s, 112 * s, 318 * s, 304 * s), radius=34 * s, fill=w)
+    d.polygon([(118 * s, 112 * s), (144 * s, 74 * s), (240 * s, 74 * s), (266 * s, 112 * s)], fill=w)
+    # lens
+    d.ellipse((126 * s, 142 * s, 258 * s, 274 * s), fill=(45, 80, 96, 255))
+    d.ellipse((150 * s, 166 * s, 234 * s, 250 * s), fill=(255, 255, 255, 255))
+    d.ellipse((174 * s, 190 * s, 210 * s, 226 * s), fill=(45, 80, 96, 255))
+    # flash dot
+    d.ellipse((270 * s, 138 * s, 296 * s, 164 * s), fill=(45, 80, 96, 255))
+    return img
+
+
 APPS = {
     "tomato": make_tomato,
     "manager": make_manager,
     "wireless": make_wireless,
     "settings": make_settings,
     "apk": make_apk,
+    "camera": make_camera,
 }
 
 

@@ -43,6 +43,24 @@ typedef struct {
     char board_rev[12];
 } ed_hw_status_t;
 
+/* 左侧 H2 摄像头模块实时状态（设备端由 main/ed_camera.c 提供，主机为模拟桩） */
+typedef struct {
+    bool available;
+    bool starting;
+    bool streaming;
+    bool capturing;
+    bool flash;
+    bool flip;
+    bool preview_on;
+    int width, height;
+    int fps;
+    int photo_count;
+    uint32_t frame_seq;
+    char sensor[16];
+    char message[96];
+    char last_photo[24];
+} ed_camera_status_t;
+
 #define ED_SND_TAP 1
 #define ED_SND_OK 2
 #define ED_SND_ERR 3
@@ -76,7 +94,8 @@ typedef struct {
     bool (*sta_connected)(void);
     const char *(*sta_ip)(void);
     const char *(*sta_ssid)(void);
-    /* HTTP GET; returns malloc'd NUL-terminated body, sets out_len; NULL on failure */
+    /* HTTP GET; returns reusable internal NUL-terminated body (valid until next call, do NOT free),
+       sets out_len; NULL on failure */
     char *(*http_get)(const char *url, int *out_len, int timeout_ms);
     /* on-device Wi-Fi setup: synchronous scan + async connect */
     int (*sta_scan)(ed_wifi_ap_t *out, int max);
@@ -94,6 +113,19 @@ typedef struct {
     /* Returns true when the web UI queued an install/import request.
        kind: 1 = apk, 2 = txt. name is a file name inside upload_dir. */
     bool (*take_request)(char *name, int namesz, int *kind);
+
+    /* left-slot camera module (DVP), optional on host */
+    const ed_camera_status_t *(*camera_status)(void);
+    int (*camera_start)(void);
+    void (*camera_stop)(void);
+    int (*camera_capture)(void);
+    void (*camera_set_flash)(bool on);
+    void (*camera_set_flip)(bool flip);
+    void (*camera_set_preview)(bool on);
+    bool (*camera_get_preview)(uint16_t *dst, int dst_w, int dst_h, int src_y);
+    bool (*camera_photo_info)(int index, char *name, int namesz, int *size);
+    bool (*camera_load_photo)(int index, uint16_t *dst, int w, int h);
+    bool (*camera_delete_photo)(int index);
 } ed_sys_t;
 
 extern ed_sys_t ed_sys;

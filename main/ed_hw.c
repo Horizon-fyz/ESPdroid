@@ -46,7 +46,6 @@ static bool s_spk_open;
 static esp_codec_dev_handle_t s_spk;
 static esp_codec_dev_handle_t s_mic;
 static QueueHandle_t s_snd_q;
-static int16_t *s_rec_buf;
 
 /* ---------------- motor (lazy) ---------------- */
 
@@ -139,7 +138,13 @@ static void play_tone(int freq, int ms, int amp)
 
 static void record_and_playback(void)
 {
-    if (!s_mic || !s_rec_buf || !s_spk) {
+    if (!s_mic || !s_spk) {
+        s_st.audio_busy = 0;
+        return;
+    }
+    int16_t *rec = (int16_t *)heap_caps_malloc(
+        AUDIO_SR * RECORD_SECONDS * AUDIO_CH * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!rec) {
         s_st.audio_busy = 0;
         return;
     }
@@ -152,6 +157,7 @@ static void record_and_playback(void)
     fs.sample_rate = AUDIO_SR;
     if (esp_codec_dev_open(s_mic, &fs) != 0) {
         s_st.audio_busy = 0;
+        heap_caps_free(rec);
         open_speaker();
         return;
     }
@@ -162,7 +168,7 @@ static void record_and_playback(void)
         int n = total_frames - got;
         if (n > AUDIO_CHUNK) n = AUDIO_CHUNK;
         int len = n * AUDIO_CH * (int)sizeof(int16_t);
-        if (esp_codec_dev_read(s_mic, s_rec_buf + got * AUDIO_CH, len) != 0) break;
+        if (esp_codec_dev_read(s_mic, rec + got * AUDIO_CH, len) != 0) break;
         got += n;
     }
     esp_codec_dev_close(s_mic);
@@ -174,11 +180,12 @@ static void record_and_playback(void)
             int n = got - sent;
             if (n > AUDIO_CHUNK) n = AUDIO_CHUNK;
             int len = n * AUDIO_CH * (int)sizeof(int16_t);
-            if (esp_codec_dev_write(s_spk, s_rec_buf + sent * AUDIO_CH, len) != 0) break;
+            if (esp_codec_dev_write(s_spk, rec + sent * AUDIO_CH, len) != 0) break;
             sent += n;
         }
         s_st.audio_busy = 0;
     }
+    heap_caps_free(rec);
 }
 
 static void audio_task(void *arg)
@@ -244,8 +251,6 @@ static bool ensure_audio(void)
     s_mic_ok = s_mic != NULL;
     if (s_audio_ok) {
         s_snd_q = xQueueCreate(8, sizeof(int));
-        s_rec_buf = (int16_t *)heap_caps_malloc(
-            AUDIO_SR * RECORD_SECONDS * AUDIO_CH * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (s_snd_q) xTaskCreate(audio_task, "ed_audio", 6144, NULL, 4, NULL);
     }
     s_st.audio_ok = s_audio_ok;

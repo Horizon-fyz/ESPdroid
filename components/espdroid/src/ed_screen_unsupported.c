@@ -6,20 +6,41 @@
 #include "ed_sys.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef ESP_PLATFORM
-#include "esp_attr.h"
-#endif
-#ifndef EXT_RAM_BSS_ATTR
-#define EXT_RAM_BSS_ATTR
+#include "esp_heap_caps.h"
 #endif
 
 #define U_HEADER_BOTTOM (ED_CONTENT_Y + 58)
 #define U_BTN_Y 398
 #define U_BTN_H 40
 
-static EXT_RAM_BSS_ATTR uint8_t s_icon[ED_ICON_BYTES];
+static uint8_t *s_icon;
+
+static uint8_t *unsupported_icon_ensure(void)
+{
+    if (!s_icon) {
+#ifdef ESP_PLATFORM
+        s_icon = (uint8_t *)heap_caps_malloc(ED_ICON_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+        s_icon = (uint8_t *)malloc(ED_ICON_BYTES);
+#endif
+    }
+    return s_icon;
+}
+
+static void unsupported_exit(void)
+{
+    if (!s_icon) return;
+#ifdef ESP_PLATFORM
+    heap_caps_free(s_icon);
+#else
+    free(s_icon);
+#endif
+    s_icon = NULL;
+}
 
 static void draw_unsupported(ed_canvas_t *cv)
 {
@@ -38,8 +59,9 @@ static void draw_unsupported(ed_canvas_t *cv)
     }
     /* app identity */
     int y = U_HEADER_BOTTOM + 8;
-    if (a->has_icon && ed_apps_load_icon(a->package, s_icon)) {
-        ed_appicon_draw_raw(cv, s_icon, 24, y, 56);
+    uint8_t *ibuf = a->has_icon ? unsupported_icon_ensure() : NULL;
+    if (ibuf && ed_apps_load_icon(a->package, ibuf)) {
+        ed_appicon_draw_raw(cv, ibuf, 24, y, 56);
     } else {
         ed_appicon_draw(cv, "apk", 24, y, 56);
     }
@@ -94,7 +116,7 @@ static void unsupported_touch(int x, int y, int phase)
 const ed_app_ui_t ed_ui_unsupported = {
     .id = "unsupported",
     .enter = NULL,
-    .exit = NULL,
+    .exit = unsupported_exit,
     .draw = draw_unsupported,
     .touch = unsupported_touch,
     .tick = NULL,

@@ -6,6 +6,7 @@ idf_component_register(
         "src/ed_json.c"
         "src/ed_online.c"
         "src/ed_assets.c"
+        "src/ed_pinyin.c"
         "src/ed_apk.c"
         "src/ed_apps.c"
         "src/ed_ui.c"
@@ -15,6 +16,7 @@ idf_component_register(
         "src/ed_screen_wireless.c"
         "src/ed_screen_settings.c"
         "src/ed_screen_hardware.c"
+        "src/ed_screen_camera.c"
         "src/ed_screen_unsupported.c"
     INCLUDE_DIRS
         "include"
@@ -25,6 +27,7 @@ idf_component_register(
         "assets/font24.bin"
         "assets/ui_icons.bin"
         "assets/app_icons.bin"
+        "assets/pinyin.bin"
 )
 
-target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error=format-truncation -Wno-error=format-overflow)
+target_compile_options(${COMPONENT_LIB} PRIVATE -O3 -Wno-error=format-truncation -Wno-error=format-overflow)

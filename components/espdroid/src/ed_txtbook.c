@@ -485,7 +485,27 @@ bool ed_txt_open(const char *filename)
         parse_filename_meta(filename, s_title, sizeof(s_title), s_author, sizeof(s_author));
     }
 
-    int cap = 64;
+    /* 第一遍只统计章节数，按精确数量一次性分配元数据，避免大书多轮扩容峰值 */
+    size_t first_head = 0;
+    bool have_head = false;
+    int chapter_count = 0;
+    size_t scan = 0;
+    while (scan < s_data_len) {
+        const char *line = s_data + scan;
+        const char *nl = memchr(line, '\n', s_data_len - scan);
+        size_t next = nl ? (size_t)(nl - s_data) + 1 : s_data_len;
+        const char *le = nl ? nl : s_data + s_data_len;
+        while (le > line && le[-1] == '\r') le--;
+        if (is_chapter_line(line, le)) {
+            if (!have_head) {
+                first_head = scan;
+                have_head = true;
+            }
+            chapter_count++;
+        }
+        scan = next;
+    }
+    int cap = chapter_count > 0 ? chapter_count : 1;
     s_titles = (char (*)[80])txt_alloc((size_t)cap * sizeof(s_titles[0]));
     s_offs = (uint32_t *)txt_alloc((size_t)cap * sizeof(uint32_t));
     s_lens = (uint32_t *)txt_alloc((size_t)cap * sizeof(uint32_t));
@@ -496,8 +516,6 @@ bool ed_txt_open(const char *filename)
     }
     s_ch_count = 0;
     int cur_ch = -1;
-    size_t first_head = 0;
-    bool have_head = false;
     size_t pos = 0;
     while (pos < s_data_len) {
         const char *line = s_data + pos;
@@ -506,45 +524,21 @@ bool ed_txt_open(const char *filename)
         const char *le = nl ? nl : s_data + s_data_len;
         while (le > line && le[-1] == '\r') le--;
         if (is_chapter_line(line, le)) {
-            if (!have_head) {
-                first_head = pos;
-                have_head = true;
-            }
             if (cur_ch >= 0) {
                 size_t b = s_offs[cur_ch];
                 size_t e = pos;
                 while (e > b && (s_data[e - 1] == '\n' || s_data[e - 1] == '\r')) e--;
                 s_lens[cur_ch] = (uint32_t)(e > b ? e - b : 0);
             }
-            if (s_ch_count >= cap) {
-                int ncap = cap * 2;
-                char (*nt)[80] = (char (*)[80])txt_alloc((size_t)ncap * sizeof(nt[0]));
-                uint32_t *no = (uint32_t *)txt_alloc((size_t)ncap * sizeof(uint32_t));
-                uint32_t *nl2 = (uint32_t *)txt_alloc((size_t)ncap * sizeof(uint32_t));
-                if (!nt || !no || !nl2) {
-                    txt_free(nt);
-                    txt_free(no);
-                    txt_free(nl2);
-                    break;
-                }
-                memcpy(nt, s_titles, (size_t)s_ch_count * sizeof(nt[0]));
-                memcpy(no, s_offs, (size_t)s_ch_count * sizeof(uint32_t));
-                memcpy(nl2, s_lens, (size_t)s_ch_count * sizeof(uint32_t));
-                txt_free(s_titles);
-                txt_free(s_offs);
-                txt_free(s_lens);
-                s_titles = nt;
-                s_offs = no;
-                s_lens = nl2;
-                cap = ncap;
+            if (s_ch_count < cap) {
+                copy_utf8_trunc(s_titles[s_ch_count], sizeof(s_titles[0]), line, (size_t)(le - line));
+                size_t b = next;
+                while (b < s_data_len && (s_data[b] == '\n' || s_data[b] == '\r')) b++;
+                s_offs[s_ch_count] = (uint32_t)b;
+                s_lens[s_ch_count] = 0;
+                cur_ch = s_ch_count;
+                s_ch_count++;
             }
-            copy_utf8_trunc(s_titles[s_ch_count], sizeof(s_titles[0]), line, (size_t)(le - line));
-            size_t b = next;
-            while (b < s_data_len && (s_data[b] == '\n' || s_data[b] == '\r')) b++;
-            s_offs[s_ch_count] = (uint32_t)b;
-            s_lens[s_ch_count] = 0;
-            cur_ch = s_ch_count;
-            s_ch_count++;
         }
         pos = next;
     }
@@ -630,9 +624,10 @@ bool ed_txt_load_chapter(int ch)
     if (s_loaded_ch == ch && s_ch_buf) return true;
     uint32_t off = s_offs[ch];
     uint32_t len = s_lens[ch];
-    if ((size_t)len + 1 > s_ch_cap) {
-        size_t ncap = (size_t)len + 1;
-        if (ncap < 4096) ncap = 4096;
+    size_t need = (size_t)len + 1;
+    if (need > s_ch_cap) {
+        size_t ncap = s_ch_cap ? s_ch_cap : 4096;
+        while (ncap < need) ncap *= 2;
         char *nb = (char *)txt_alloc(ncap);
         if (!nb) return false;
         txt_free(s_ch_buf);
